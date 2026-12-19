@@ -147,8 +147,8 @@ function assertGuide(text) {
   assert.match(text, /توکن نداری؟/);
   assert.match(text, /۱\) دکمهٔ «ساخت توکن آماده»/);
   assert.match(text, /۳\) توکن را کپی کن/);
-  assert.match(text, /همهٔ دسترسی‌ها از قبل تیک خورده‌اند/);
-  assert.ok(text.length < 900, "guide screen stays short, not a wall of text");
+  assert.match(text, /دسترسی‌ها آماده‌اند/);
+  assert.ok(text.length < 650, "guide screen stays short, not a wall of text");
   // Persian direction: no visible line starts with an English word.
   const visible = text.replace(/<[^>]+>/g, "\n");
   for (const line of visible.split("\n")) {
@@ -287,4 +287,22 @@ test("discovery fails: token kept, ID asked as fallback, then stored", async () 
   await post(env, noList, messageUpdate(SECOND_ID, 72));
   assert.match(lastText(telegramCalls), /اکانت تازه تست و ذخیره شد/);
   assert.equal(db.settings.get("cf_active_account"), SECOND_ID);
+});
+
+test("add-account guide is short, numbered, Persian-first", async () => {
+  const { strings } = await import("../src/i18n.js");
+  for (const lang of ["fa", "en"]) {
+    const t = strings(lang);
+    const body = `${t.accountAskTokenOnly}\n\n${t.tokenGuide}\n${t.tokenGuideChooseAccount}\n\n${t.tokenFooter}`;
+    const lines = body.split("\n").filter((l) => l.trim());
+    assert.ok(lines.length <= 8, `${lang}: at most 8 lines`);
+    assert.ok(body.length <= 420, `${lang}: short (${body.length})`);
+    assert.ok(lines.every((l) => l.length <= 90), `${lang}: no wall lines`);
+  }
+  const fa = strings("fa");
+  const body = `${fa.accountAskTokenOnly}\n${fa.tokenGuide}\n${fa.tokenGuideChooseAccount}\n${fa.tokenFooter}`;
+  for (const line of body.split("\n")) {
+    assert.ok(!/^[A-Za-z]/.test(line.trim()), `fa line must not start with English: ${line}`);
+  }
+  assert.match(body, /۱\)/); assert.match(body, /۲\)/); assert.match(body, /۳\)/);
 });

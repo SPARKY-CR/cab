@@ -1831,7 +1831,7 @@ export function tokenTemplateUrl(accountId) {
 /** Token-ask screen: intro line plus the step-by-step guide. */
 function tokenGuideScreen(t, title, intro, accountId, icon = "🔑") {
   const locked = ACCOUNT_ID_RE.test(String(accountId ?? ""));
-  const body = `${intro}\n\n${t.tokenGuide}${locked ? "" : `\n${t.tokenGuideChooseAccount}`}`;
+  const body = `${intro}\n\n${t.tokenGuide}${locked ? "" : `\n${t.tokenGuideChooseAccount}`}\n\n${t.tokenFooter}`;
   return titledScreen(title, body, icon);
 }
 

@@ -221,7 +221,7 @@ test("bad account id is deleted and rejected; stranger gets silence during add f
 
   await post(env, fetchImpl, messageUpdate(OWNER, "not-an-account-id", 71));
   assert.equal(telegramCalls[0].method, "deleteMessage");
-  assert.match(lastText(telegramCalls), /این شناسهٔ اکانت نبود/);
+  assert.match(lastText(telegramCalls), /این شناسه نبود/);
   assert.ok(db.settings.get("acct_wait")); // window stays open
   await post(env, fetchImpl, messageUpdate(OWNER, SECOND_TOKEN, 72));
   assert.match(lastText(telegramCalls), /این توکن بود، نه شناسه/);
