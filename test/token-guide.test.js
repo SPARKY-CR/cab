@@ -65,6 +65,8 @@ function makeFetch() {
       return jsonResponse(200, { ok: true, result: {} });
     }
     if (u.startsWith("https://api.cloudflare.com/")) {
+      if (u.endsWith("/accounts?per_page=50"))
+        return jsonResponse(200, { success: true, result: [{ id: SECOND_ID, name: "Second Fake" }] });
       return jsonResponse(200, { success: true, result: { name: "Fake Account", type: "standard" } });
     }
     throw new Error(`unexpected fetch: ${u}`);
@@ -142,10 +144,11 @@ function assertFullTemplate(url, expectedAccountId) {
 }
 
 function assertGuide(text) {
-  assert.match(text, /راهنمای ساخت توکن/);
-  assert.match(text, /قدم ۱/);
-  assert.match(text, /قدم ۴/);
-  assert.match(text, /همهٔ دسترسی‌هایی که ربات/);
+  assert.match(text, /توکن نداری؟/);
+  assert.match(text, /۱\) دکمهٔ «ساخت توکن آماده»/);
+  assert.match(text, /۳\) توکن را کپی کن/);
+  assert.match(text, /همهٔ دسترسی‌ها از قبل تیک خورده‌اند/);
+  assert.ok(text.length < 900, "guide screen stays short, not a wall of text");
   // Persian direction: no visible line starts with an English word.
   const visible = text.replace(/<[^>]+>/g, "\n");
   for (const line of visible.split("\n")) {
@@ -195,19 +198,43 @@ test("replace-token screen shows guide + link locked to active account", async (
   assertFullTemplate(templateButton(telegramCalls)?.url, DEFAULT_ID);
 });
 
-test("add account: guide unlocked first, then locked to the entered id", async () => {
-  const { env, fetchImpl, telegramCalls } = await claimedSetup();
+test("add account: token only, account discovered from the token", async () => {
+  const { db, env, fetchImpl, telegramCalls } = await claimedSetup();
   await post(env, fetchImpl, callbackUpdate("v1:tokenset"));
   await post(env, fetchImpl, messageUpdate(GOOD_TOKEN, 42));
   telegramCalls.length = 0;
 
   await post(env, fetchImpl, callbackUpdate("v1:acctadd"));
   assertGuide(lastText(telegramCalls));
-  assert.match(lastText(telegramCalls), /انتخاب اکانت/);
+  assert.match(lastText(telegramCalls), /فقط توکن اکانت تازه را بفرست/);
+  assert.match(lastText(telegramCalls), /شناسه لازم نیست/);
   assertFullTemplate(templateButton(telegramCalls)?.url, "*");
+  assert.ok(lastButtons(telegramCalls).some((b) => b.callback_data === "v1:acctmanual"));
 
+  // Sending an ID here is explained, window stays open.
   await post(env, fetchImpl, messageUpdate(SECOND_ID, 60));
-  assertGuide(lastText(telegramCalls));
+  assert.match(lastText(telegramCalls), /این شناسه بود، نه توکن/);
+  assert.ok(db.settings.get("acct_wait"));
+
+  await post(env, fetchImpl, messageUpdate(GOOD_TOKEN, 61));
+  assert.match(lastText(telegramCalls), /اکانت تازه تست و ذخیره شد/);
+  assert.equal(db.settings.get("cf_active_account"), SECOND_ID);
+});
+
+test("add account: manual id path still works, token-at-id explained", async () => {
+  const { db, env, fetchImpl, telegramCalls } = await claimedSetup();
+  await post(env, fetchImpl, callbackUpdate("v1:acctadd"));
+  await post(env, fetchImpl, callbackUpdate("v1:acctmanual"));
+  assert.match(lastText(telegramCalls), /قدم ۱ از ۲/);
+  assert.match(lastText(telegramCalls), /توکن را الان نفرست/);
+  assert.ok(!templateButton(telegramCalls), "no token guide on the id step");
+
+  await post(env, fetchImpl, messageUpdate(GOOD_TOKEN, 62));
+  assert.match(lastText(telegramCalls), /این توکن بود، نه شناسه/);
+  assert.ok(db.settings.get("acct_wait"));
+
+  await post(env, fetchImpl, messageUpdate(SECOND_ID, 63));
+  assert.match(lastText(telegramCalls), /قدم ۲ از ۲/);
   assertFullTemplate(templateButton(telegramCalls)?.url, SECOND_ID);
 });
 
@@ -218,7 +245,46 @@ test("english guide and link on the add-account path", async () => {
   telegramCalls.length = 0;
 
   await post(env, fetchImpl, callbackUpdate("v1:acctadd"));
-  assert.match(lastText(telegramCalls), /How to create the token/);
-  assert.match(lastText(telegramCalls), /Step 1/);
+  assert.match(lastText(telegramCalls), /Send only the new account/);
+  assert.match(lastText(telegramCalls), /No ID needed/);
   assertFullTemplate(templateButton(telegramCalls)?.url, "*");
+});
+
+test("token with several accounts: pick buttons, choice is stored", async () => {
+  const { db, env, fetchImpl, telegramCalls } = await claimedSetup();
+  const multi = async (url, init = {}) => {
+    if (String(url).endsWith("/accounts?per_page=50")) {
+      return jsonResponse(200, { success: true, result: [
+        { id: DEFAULT_ID, name: "Fake Account" },
+        { id: SECOND_ID, name: "Second Fake" },
+      ] });
+    }
+    return fetchImpl(url, init);
+  };
+  await post(env, multi, callbackUpdate("v1:acctadd"));
+  await post(env, multi, messageUpdate(GOOD_TOKEN, 70));
+  assert.match(lastText(telegramCalls), /چند اکانت/);
+  assert.ok(lastButtons(telegramCalls).some((b) => b.callback_data === `v1:acctpick:${SECOND_ID}`));
+  assert.ok(!db.settings.get("acct_pending").includes(GOOD_TOKEN)); // encrypted at rest
+  await post(env, multi, callbackUpdate(`v1:acctpick:${SECOND_ID}`));
+  assert.match(lastText(telegramCalls), /اکانت تازه تست و ذخیره شد/);
+  assert.equal(db.settings.get("cf_active_account"), SECOND_ID);
+  assert.equal(db.settings.get("acct_pending"), undefined);
+});
+
+test("discovery fails: token kept, ID asked as fallback, then stored", async () => {
+  const { db, env, fetchImpl, telegramCalls } = await claimedSetup();
+  const noList = async (url, init = {}) => {
+    if (String(url).endsWith("/accounts?per_page=50")) {
+      return jsonResponse(403, { success: false, errors: [{ message: "fake forbidden" }] });
+    }
+    return fetchImpl(url, init);
+  };
+  await post(env, noList, callbackUpdate("v1:acctadd"));
+  await post(env, noList, messageUpdate(GOOD_TOKEN, 71));
+  assert.match(lastText(telegramCalls), /اکانت از روی توکن پیدا نشد/);
+  assert.ok(!db.settings.get("acct_wait").includes(GOOD_TOKEN));
+  await post(env, noList, messageUpdate(SECOND_ID, 72));
+  assert.match(lastText(telegramCalls), /اکانت تازه تست و ذخیره شد/);
+  assert.equal(db.settings.get("cf_active_account"), SECOND_ID);
 });

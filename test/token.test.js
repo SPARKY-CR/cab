@@ -121,7 +121,7 @@ test("menu always shows the accounts/token button", async () => {
   const { env, fetchImpl, telegramCalls } = await claimedSetup();
   // /start with no token asks for the token first; Later -> menu.
   await post(env, fetchImpl, messageUpdate(OWNER, "/start"));
-  assert.match(lastText(telegramCalls), /برای شروع، توکن کلادفلر/);
+  assert.match(lastText(telegramCalls), /برای شروع، فقط توکن را بفرست/);
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:menu"));
   assert.ok(lastKeyboardData(telegramCalls).includes("v1:token"));
 
@@ -171,7 +171,7 @@ test("wrong token is deleted, rejected by the probe, and never stored", async ()
   assert.equal(telegramCalls[0].method, "deleteMessage");
   assert.equal(db.settings.get("cf_accounts"), undefined);
   assert.ok(db.auditRows.some((r) => r.action === "token_set" && r.result.startsWith("fail:")));
-  assert.match(lastText(telegramCalls), /قبول نکرد/);
+  assert.match(lastText(telegramCalls), /برای این اکانت نیست/);
   assert.ok(!lastText(telegramCalls).includes(BAD_TOKEN));
 });
 

@@ -45,6 +45,13 @@ function makeFetch() {
     if (u.startsWith("https://api.cloudflare.com/")) {
       const auth = init.headers?.Authorization ?? "";
       cfCalls.push({ url: u, method: init.method ?? "GET", auth });
+      if (u.endsWith("/accounts?per_page=50")) {
+        if (auth === `Bearer ${SECOND_TOKEN}`)
+          return jsonResponse(200, { success: true, result: [{ id: SECOND_ID, name: "Second Fake" }] });
+        if (auth === `Bearer ${GOOD_TOKEN}`)
+          return jsonResponse(200, { success: true, result: [{ id: DEFAULT_ID, name: "Fake Account" }] });
+        return jsonResponse(403, { success: false, errors: [{ message: "fake forbidden" }] });
+      }
       const ok =
         (u.includes(DEFAULT_ID) && (auth === `Bearer ${GOOD_TOKEN}` || auth === "Bearer fake-env-token-xyz")) ||
         (u.includes(SECOND_ID) && auth === `Bearer ${SECOND_TOKEN}`);
@@ -115,14 +122,13 @@ async function claimedSetup(envOverrides) {
 
 async function addSecondAccount(env, fetchImpl) {
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:acctadd"));
-  await post(env, fetchImpl, messageUpdate(OWNER, SECOND_ID, 60));
   await post(env, fetchImpl, messageUpdate(OWNER, SECOND_TOKEN, 61));
 }
 
 test("claim with no token: welcome + token ask, paste works immediately", async () => {
   const { db, env, fetchImpl, telegramCalls, claimText, claimKeyboard } = await claimedSetup();
   assert.match(claimText, /صاحب ربات ثبت شد/);
-  assert.match(claimText, /برای شروع، توکن کلادفلر/);
+  assert.match(claimText, /برای شروع، فقط توکن را بفرست/);
   assert.ok(claimKeyboard.flat().some((b) => /بعداً/.test(b.text)));
   assert.ok(db.settings.get("token_wait_until")); // window already open
 
@@ -135,7 +141,7 @@ test("claim with no token: welcome + token ask, paste works immediately", async 
 test("first /start asks for token; Later goes to menu; with token /start is menu", async () => {
   const { db, env, fetchImpl, telegramCalls } = await claimedSetup();
   await post(env, fetchImpl, messageUpdate(OWNER, "/start"));
-  assert.match(lastText(telegramCalls), /برای شروع، توکن کلادفلر/);
+  assert.match(lastText(telegramCalls), /برای شروع، فقط توکن را بفرست/);
   assert.ok(db.settings.get("token_wait_until"));
 
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:menu")); // Later
@@ -162,8 +168,8 @@ test("add account: id and token messages deleted, tested, stored encrypted, beco
   cfCalls.length = 0;
   await addSecondAccount(env, fetchImpl);
   const deletes = telegramCalls.filter((c) => c.method === "deleteMessage").map((c) => c.payload.message_id);
-  assert.deepEqual(deletes, [60, 61]); // id message and token message both deleted
-  assert.ok(cfCalls.some((c) => c.url.includes(`/accounts/${SECOND_ID}`) && c.method === "GET"));
+  assert.deepEqual(deletes, [61]); // token-only: no id message needed
+  assert.ok(cfCalls.some((c) => c.url.endsWith("/accounts?per_page=50"))); // discovered from token
   assert.match(lastText(telegramCalls), /اکانت تازه تست و ذخیره شد/);
   assert.equal(db.settings.get("cf_active_account"), SECOND_ID);
   const stored = db.settings.get("cf_accounts");
@@ -207,6 +213,7 @@ test("account list: select switches active, delete needs two steps", async () =>
 test("bad account id is deleted and rejected; stranger gets silence during add flow", async () => {
   const { db, env, fetchImpl, telegramCalls } = await claimedSetup();
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:acctadd"));
+  await post(env, fetchImpl, callbackUpdate(OWNER, "v1:acctmanual"));
   telegramCalls.length = 0;
   await post(env, fetchImpl, messageUpdate(STRANGER, SECOND_ID, 70));
   assert.equal(telegramCalls.length, 0); // silence, window untouched
@@ -214,8 +221,11 @@ test("bad account id is deleted and rejected; stranger gets silence during add f
 
   await post(env, fetchImpl, messageUpdate(OWNER, "not-an-account-id", 71));
   assert.equal(telegramCalls[0].method, "deleteMessage");
-  assert.match(lastText(telegramCalls), /شناسهٔ اکانت نیست/);
-  assert.equal(db.settings.get("acct_wait"), undefined);
+  assert.match(lastText(telegramCalls), /این شناسهٔ اکانت نبود/);
+  assert.ok(db.settings.get("acct_wait")); // window stays open
+  await post(env, fetchImpl, messageUpdate(OWNER, SECOND_TOKEN, 72));
+  assert.match(lastText(telegramCalls), /این توکن بود، نه شناسه/);
+  assert.ok(db.settings.get("acct_wait"));
   assert.equal(db.settings.get("cf_accounts"), undefined);
 });
 

@@ -590,10 +590,13 @@ async function onCallback(ctx, query) {
       if (!entryId) {
         // No known account yet: collect the account id first instead
         // of asking for a token that can never be tested.
-        await ctx.store.setSetting("acct_wait", JSON.stringify({ step: "id", until: ctx.now() + TOKEN_WAIT_MS }));
+        await ctx.store.setSetting("acct_wait", JSON.stringify({ step: "tokenonly", until: ctx.now() + TOKEN_WAIT_MS }));
         const sent = await render(ctx, chatId, messageId, lang,
-          tokenGuideScreen(t, t.accountsTitle, t.accountAskId, "", "➕"),
-          tokenGuideKeyboard(t, "", [[backButton(t, callbackData("token"))]]));
+          tokenGuideScreen(t, t.accountsTitle, t.accountAskTokenOnly, "", "➕"),
+          tokenGuideKeyboard(t, "", [
+            [{ text: t.accountManualBtn, callback_data: callbackData("acctmanual") }],
+            [backButton(t, callbackData("token"))],
+          ]));
         await safeAudit(ctx, "account_wait", auditResult(ctx, sent));
         break;
       }
@@ -624,15 +627,55 @@ async function onCallback(ctx, query) {
       const t = strings(lang);
       await setFlow(ctx, null);
       await ctx.store.deleteSetting("token_wait_until");
-      await ctx.store.setSetting("acct_wait", JSON.stringify({ step: "id", until: ctx.now() + TOKEN_WAIT_MS }));
-      // New account: id not known yet, so the template is unlocked
-      // (accountId=*) and the guide tells the user to pick it there.
+      // Token-only first: the account is discovered from the token
+      // (GET /accounts). Manual ID entry stays as a fallback button.
+      await ctx.store.setSetting("acct_wait", JSON.stringify({ step: "tokenonly", until: ctx.now() + TOKEN_WAIT_MS }));
       const sent = await render(
         ctx, chatId, messageId, lang,
-        tokenGuideScreen(t, t.accountsTitle, t.accountAskId, "", "➕"),
-        tokenGuideKeyboard(t, "", [[backButton(t, callbackData("token"))]]),
+        tokenGuideScreen(t, t.accountsTitle, t.accountAskTokenOnly, "", "➕"),
+        tokenGuideKeyboard(t, "", [
+          [{ text: t.accountManualBtn, callback_data: callbackData("acctmanual") }],
+          [backButton(t, callbackData("token"))],
+        ]),
       );
       await safeAudit(ctx, "account_wait", auditResult(ctx, sent));
+      break;
+    }
+    case "acctmanual": {
+      const t = strings(lang);
+      await ctx.store.setSetting("acct_wait", JSON.stringify({ step: "id", until: ctx.now() + TOKEN_WAIT_MS }));
+      const sent = await render(
+        ctx, chatId, messageId, lang,
+        titledScreen(t.accountsTitle, t.accountAskId, "➕"),
+        [[backButton(t, callbackData("token"))]],
+      );
+      await safeAudit(ctx, "account_wait", auditResult(ctx, sent));
+      break;
+    }
+    case "acctpick": {
+      const t = strings(lang);
+      const raw = await ctx.store.getSetting("acct_pending");
+      let pending = null;
+      try { pending = raw ? JSON.parse(raw) : null; } catch { pending = null; }
+      const choice = pending?.accounts?.find((a) => a.id === parsed.accountId);
+      if (!pending || ctx.now() > Number(pending.until) || !choice) {
+        await ctx.store.deleteSetting("acct_pending");
+        await render(ctx, chatId, messageId, lang,
+          titledScreen(t.accountsTitle, t.accountPickExpired, "➕"),
+          [[backButton(t, callbackData("token"))]]);
+        await safeAudit(ctx, "account_add", "fail:pick_expired");
+        break;
+      }
+      await ctx.store.deleteSetting("acct_pending");
+      const token = await decryptToken(pending.tokenEnc, tokenKeySecret(ctx));
+      if (!token) {
+        await render(ctx, chatId, messageId, lang,
+          titledScreen(t.accountsTitle, t.accountPickExpired, "➕"),
+          [[backButton(t, callbackData("token"))]]);
+        await safeAudit(ctx, "account_add", "fail:pick_decrypt");
+        break;
+      }
+      await finishAccountAdd(ctx, chatId, lang, token, choice.id, choice.name, true);
       break;
     }
     case "acctsel": {
@@ -1853,7 +1896,7 @@ async function clearSearchTerms(ctx) {
   await ctx.store.deleteSettingsLike("search_");
 }
 async function clearPendingEntry(ctx) {
-  await ctx.store.deleteSettings(["token_wait_until", "acct_wait", "token_wait_target"]);
+  await ctx.store.deleteSettings(["token_wait_until", "acct_wait", "token_wait_target", "acct_pending"]);
 }
 
 /**
@@ -1917,6 +1960,54 @@ async function showTokenPage(ctx, chatId, messageId, lang) {
 const TOKEN_SHAPE_RE = /^[A-Za-z0-9._-]{20,200}$/;
 const BOT_TOKEN_SHAPE_RE = /^[0-9]{5,15}:[A-Za-z0-9_-]{30,}$/;
 
+
+/** Probe + store a token for a known account id; shared by every add path. */
+async function finishAccountAdd(ctx, chatId, lang, candidate, accountId, knownName, deleted, verify = false) {
+  const t = strings(lang);
+  let name = knownName || "";
+  if (verify || !name) {
+    const probe = new CloudflareClient({ token: candidate, accountId, fetchImpl: ctx.cf.fetchImpl });
+    try {
+      const account = await probe.getAccount();
+      if (account?.id && String(account.id).toLowerCase() !== accountId.toLowerCase()) {
+        const ok = await sendText(ctx, chatId, lang,
+          titledScreen(t.accountsTitle, t.tokenWrongAccount, "🔑"), await mainMenuKeyboard(ctx, t));
+        await safeAudit(ctx, "account_add", "fail:config:id");
+        return true;
+      }
+      name = String(account?.name ?? name);
+    } catch (err) {
+      const status = err?.status ?? 0;
+      const note = (status === 401 || status === 403) ? t.tokenWrongAccount : t.tokenBadTest;
+      const ok = await sendText(ctx, chatId, lang,
+        titledScreen(t.accountsTitle, note, "🔑"), await mainMenuKeyboard(ctx, t));
+      await safeAudit(ctx, "account_add", `fail:${err?.kind ?? "generic"}:${status}`);
+      return true;
+    }
+  }
+  const encrypted = await encryptToken(candidate, tokenKeySecret(ctx));
+  const accounts = await loadAccounts(ctx, true);
+  const entry = { id: accountId.toLowerCase(), name: truncate(name, 80), tokenEnc: encrypted };
+  const existing = accounts.findIndex((a) => a.id === entry.id);
+  if (existing >= 0) accounts[existing] = entry; else accounts.push(entry);
+  await saveAccounts(ctx, accounts);
+  await ctx.store.setSetting("cf_active_account", entry.id);
+  await ctx.store.deleteSettings(
+    ["flow", "sel", "confirm", "sel_guest", "flow_guest", "confirm_guest",
+     "gsearch_results", "gsearch_results_guest", "hist_results", "acct_pending",
+     `acct_subdomain:${entry.id}`]);
+  ctx.cf.token = ctx.env.CF_API_TOKEN || candidate;
+  ctx.cf.accountId = ctx.env.CF_API_TOKEN ? ctx.env.CF_ACCOUNT_ID : entry.id;
+  ctx.tokenResolved = true;
+  const envWins = Boolean(String(ctx.env.CF_API_TOKEN ?? "").replace(/\s+/g, ""));
+  const okText = (deleted ? t.accountAdded : t.accountAddedDeleteFailed) +
+    (envWins ? `\n${t.envTokenStillActive}` : "");
+  const ok = await sendText(ctx, chatId, lang,
+    titledScreen(t.accountsTitle, okText, "🔑"), await mainMenuKeyboard(ctx, t));
+  await safeAudit(ctx, "account_add", "ok");
+  return true;
+}
+
 /**
  * Owner message while a token/account entry is pending. Returns true
  * when consumed. Sensitive messages (token, account id) are deleted
@@ -1936,7 +2027,7 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
   let acctWait = null;
   if (acctRaw) {
     try { acctWait = JSON.parse(acctRaw); } catch { acctWait = null; }
-    if (!acctWait || !["id", "token"].includes(acctWait.step)) {
+    if (!acctWait || !["id", "token", "tokenonly", "idwithtoken"].includes(acctWait.step)) {
       await ctx.store.deleteSetting("acct_wait");
       acctWait = null;
     }
@@ -1963,13 +2054,28 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
   }
 
   // Add-account step 1: the account id.
-  if (acctWait?.step === "id") {
+  if (acctWait?.step === "id" || acctWait?.step === "idwithtoken") {
     await ctx.tg.deleteMessage(chatId, messageId);
     if (!ACCOUNT_ID_RE.test(trimmed)) {
-      await clearPendingEntry(ctx);
-      const ok = await sendText(ctx, chatId, lang, titledScreen(t.accountsTitle, t.accountBadId, "➕"), await mainMenuKeyboard(ctx, t));
-      await safeAudit(ctx, "account_add", "fail:bad_id");
+      // Keep the window open: the common mistake is sending the token
+      // at the ID step. Say so plainly and let them send the ID next.
+      const sentToken = TOKEN_SHAPE_RE.test(trimmed) && trimmed.length !== 32;
+      const ok = await sendText(ctx, chatId, lang,
+        titledScreen(t.accountsTitle, sentToken ? t.accountSentTokenAtId : t.accountBadId, "➕"),
+        [[backButton(t, callbackData("token"))]]);
+      await safeAudit(ctx, "account_add", sentToken ? "fail:token_at_id" : "fail:bad_id");
       return true;
+    }
+    if (acctWait.step === "idwithtoken" && acctWait.tokenEnc) {
+      await ctx.store.deleteSetting("acct_wait");
+      const held = await decryptToken(acctWait.tokenEnc, tokenKeySecret(ctx));
+      if (!held) {
+        const ok = await sendText(ctx, chatId, lang,
+          titledScreen(t.accountsTitle, t.accountPickExpired, "➕"), await mainMenuKeyboard(ctx, t));
+        await safeAudit(ctx, "account_add", "fail:held_decrypt");
+        return true;
+      }
+      return finishAccountAdd(ctx, chatId, lang, held, trimmed.toLowerCase(), "", true, true);
     }
     await ctx.store.setSetting("acct_wait", JSON.stringify({
       step: "token", id: trimmed.toLowerCase(), until: ctx.now() + TOKEN_WAIT_MS,
@@ -1980,6 +2086,69 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
       tokenGuideKeyboard(t, trimmed.toLowerCase(), [[backButton(t, callbackData("token"))]]),
     );
     await safeAudit(ctx, "account_wait", auditResult(ctx, ok));
+    return true;
+  }
+
+  // Token-only add: discover the account from the token itself.
+  if (acctWait?.step === "tokenonly") {
+    const deleted = await ctx.tg.deleteMessage(chatId, messageId);
+    if (ACCOUNT_ID_RE.test(trimmed)) {
+      const ok = await sendText(ctx, chatId, lang,
+        titledScreen(t.accountsTitle, t.accountSentIdAtToken, "🔑"),
+        [[backButton(t, callbackData("token"))]]);
+      await safeAudit(ctx, "account_add", "fail:id_at_token");
+      return true;
+    }
+    if (!TOKEN_SHAPE_RE.test(trimmed)) {
+      const ok = await sendText(ctx, chatId, lang,
+        titledScreen(t.accountsTitle, t.tokenBadFormat, "🔑"),
+        [[backButton(t, callbackData("token"))]]);
+      await safeAudit(ctx, "account_add", "fail:format");
+      return true;
+    }
+    await ctx.store.deleteSetting("acct_wait");
+    const probe = new CloudflareClient({ token: trimmed, accountId: "", fetchImpl: ctx.cf.fetchImpl });
+    let found = [];
+    try { found = await probe.listAccounts(); } catch { found = []; }
+    if (found.length === 1) {
+      return finishAccountAdd(ctx, chatId, lang, trimmed, found[0].id, found[0].name, deleted);
+    }
+    if (found.length > 1) {
+      const tokenEnc = await encryptToken(trimmed, tokenKeySecret(ctx));
+      await ctx.store.setSetting("acct_pending", JSON.stringify({
+        tokenEnc, accounts: found.slice(0, 20), until: ctx.now() + TOKEN_WAIT_MS,
+      }));
+      const rows = found.slice(0, 20).map((a) => [{
+        text: `👤 ${truncate(a.name || maskId(a.id), 40)}`,
+        callback_data: callbackData("acctpick", a.id),
+      }]);
+      rows.push([backButton(t, callbackData("token"))]);
+      const ok = await sendText(ctx, chatId, lang,
+        titledScreen(t.accountsTitle, t.accountPick, "➕"), rows);
+      await safeAudit(ctx, "account_pick", auditResult(ctx, ok));
+      return true;
+    }
+    // Discovery failed (token scope may hide the list): keep the token
+    // encrypted and fall back to asking for the ID only.
+    const tokenEnc = await encryptToken(trimmed, tokenKeySecret(ctx));
+    await ctx.store.setSetting("acct_wait", JSON.stringify({
+      step: "idwithtoken", tokenEnc, until: ctx.now() + TOKEN_WAIT_MS,
+    }));
+    const ok = await sendText(ctx, chatId, lang,
+      titledScreen(t.accountsTitle, t.accountListFailed, "➕"),
+      [[backButton(t, callbackData("token"))]]);
+    await safeAudit(ctx, "account_add", "fail:list_fallback");
+    return true;
+  }
+
+  // Swapped input: an account ID sent at the token step. Keep the
+  // window open and ask for the token instead of burning the claim.
+  if (ACCOUNT_ID_RE.test(trimmed)) {
+    await ctx.tg.deleteMessage(chatId, messageId);
+    const ok = await sendText(ctx, chatId, lang,
+      titledScreen(t.accountsTitle, t.accountSentIdAtToken, "🔑"),
+      [[backButton(t, callbackData("token"))]]);
+    await safeAudit(ctx, acctWait ? "account_add" : "token_set", "fail:id_at_token");
     return true;
   }
 
@@ -2022,11 +2191,13 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
   } catch (err) {
     const kind = err?.kind ?? "generic";
     const status = err?.status ?? 0;
-    return fail(`${t.tokenBadTest} (${kind}${status ? ` ${status}` : ""})`, `${kind}:${status}`);
+    const note = (status === 401 || status === 403)
+      ? t.tokenWrongAccount : `${t.tokenBadTest} (${kind}${status ? ` ${status}` : ""})`;
+    return fail(note, `${kind}:${status}`);
   }
   if (!account || typeof account !== "object" ||
       (account.id && String(account.id).toLowerCase() !== accountId.toLowerCase())) {
-    return fail(t.tokenBadTest, "config:id");
+    return fail(t.tokenWrongAccount, "config:id");
   }
   const encrypted = await encryptToken(candidate, tokenKeySecret(ctx));
   // Fresh read: a concurrent delete must not be resurrected.

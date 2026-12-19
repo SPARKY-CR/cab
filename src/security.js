@@ -65,6 +65,7 @@ export function parseCallback(data) {
     case "status":
     case "token":
     case "acctadd":
+    case "acctmanual":
     case "tokenset":
     case "tokendel":
     case "tokendelok":
@@ -90,6 +91,7 @@ export function parseCallback(data) {
       const p = page(arg2);
       return p === null ? null : { action, zoneId: arg1.toLowerCase(), page: p };
     }
+    case "acctpick":
     case "acctsel":
     case "acctdel":
     case "acctdelok": {

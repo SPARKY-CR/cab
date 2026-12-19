@@ -37,6 +37,7 @@ const HEX = "[a-f0-9]{32}";
 // method + path-template whitelist. Query strings are stripped before
 // matching. Anything else is refused before fetch.
 const WHITELIST = [
+  ["GET", /^\/accounts$/],
   ["GET", new RegExp(`^/accounts/${HEX}$`)],
   ["GET", new RegExp(`^/accounts/${HEX}/workers/scripts$`)],
   ["GET", new RegExp(`^/accounts/${HEX}/workers/scripts/${ID}$`)],
@@ -150,7 +151,7 @@ export class CloudflareClient {
         throw new CloudflareError("locked");
       }
     }
-    if (!this.configured) throw new CloudflareError("config");
+    if (!this.token || (!this.accountId && !(method === "GET" && path.split("?")[0] === "/accounts"))) throw new CloudflareError("config");
     let res;
     try {
       res = await this.fetchImpl(`${API_BASE}${path}`, {
@@ -206,6 +207,14 @@ export class CloudflareClient {
 
   acct(path) {
     return `/accounts/${enc(this.accountId)}${path}`;
+  }
+
+  /** Accounts this token can reach (token-only account discovery). */
+  async listAccounts() {
+    const body = await this.request("GET", "/accounts?per_page=50");
+    return asArray(body.result)
+      .filter((a) => a && typeof a === "object" && /^[a-f0-9]{32}$/i.test(String(a.id ?? "")))
+      .map((a) => ({ id: String(a.id).toLowerCase(), name: String(a.name ?? "") }));
   }
 
   async getAccount() {
