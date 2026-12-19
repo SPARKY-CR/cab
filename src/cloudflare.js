@@ -135,6 +135,19 @@ export function isWhitelisted(method, path) {
   return WHITELIST.some(([m, re]) => m === method && re.test(clean));
 }
 
+/** Clean an API error message for display: redact secrets/ids, cap length. */
+export function sanitizeApiMessage(message) {
+  let s = String(message ?? "")
+    .replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, " ")
+    .replace(/Bearer\s+\S+/gi, "Bearer …")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "…")
+    .replace(/\b[a-f0-9]{32,}\b/gi, "…")
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, "…")
+    .replace(/\s+/g, " ").trim();
+  if (s.length > 240) s = `${s.slice(0, 239)}…`;
+  return s;
+}
+
 export class CloudflareClient {
   constructor({ token, accountId, fetchImpl }) {
     this.token = token;
@@ -206,16 +219,21 @@ export class CloudflareClient {
         const kind = res.status === 401 || res.status === 403 ||
           /auth|permission|forbidden|not authorized/i.test(msg)
           ? "permission" : classify(res.status);
-        throw new CloudflareError(kind, res.status);
+        const e = new CloudflareError(kind, res.status);
+        e.apiMessage = sanitizeApiMessage(parsed?.errors?.[0]?.message);
+        if (this.token) e.apiMessage = e.apiMessage.split(this.token).join("…");
+        throw e;
       }
       return parsed;
     }
     if (!res.ok || !parsed || parsed.success !== true) {
       const e = new CloudflareError(classify(res.status), res.status);
-      // Numeric API error codes only (never messages): callers map a
-      // few known codes to honest explanations.
       e.codes = asArray(parsed?.errors)
         .map((x) => Number(x?.code)).filter((c) => Number.isInteger(c));
+      // Sanitized first API message for display under the friendly
+      // text: no tokens, ids, emails or control/bidi characters.
+      e.apiMessage = sanitizeApiMessage(asArray(parsed?.errors)[0]?.message);
+      if (this.token) e.apiMessage = e.apiMessage.split(this.token).join("…");
       throw e;
     }
     return parsed;

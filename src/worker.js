@@ -1818,6 +1818,16 @@ async function showUsage(ctx, chatId, messageId, lang) {
   await safeAudit(ctx, "usage", auditResult(ctx, sent));
 }
 
+/** Sanitized Cloudflare code+message under the friendly error text. */
+function apiErrorDetail(t, err) {
+  const codes = Array.isArray(err?.codes) ? err.codes : [];
+  const message = String(err?.apiMessage ?? "");
+  if (!codes.length && !message) return "";
+  const codePart = codes.length ? `[${codes.join(", ")}] ` : "";
+  // RLM keeps the English API text from flipping the Persian line.
+  return `\n\n${t.apiErrorLead} \u200F${codePart}${message}`.trimEnd();
+}
+
 async function showError(ctx, chatId, messageId, lang, action, err) {
   const t = strings(lang);
   const kind = err instanceof CloudflareError ? err.kind : "generic";
@@ -1829,7 +1839,8 @@ async function showError(ctx, chatId, messageId, lang, action, err) {
     : kind === "config" ? t.errConfig
     : kind === "invalid" ? t.errInvalid
     : t.errGeneric;
-  const rich = heading(t.errorTitle, ICONS.error, 1) + "\n" + quote(text, true) + "\n" + divider() + "\n" + footer(t.errorFooter);
+  const fullText = text + apiErrorDetail(t, err);
+  const rich = heading(t.errorTitle, ICONS.error, 1) + "\n" + quote(fullText, true) + "\n" + divider() + "\n" + footer(t.errorFooter);
   const rows = [];
   if (!ctx.isGuest && (kind === "config" || kind === "permission")) {
     rows.push([{ text: t.accountsTitle, callback_data: callbackData("token") }]);
@@ -1839,7 +1850,7 @@ async function showError(ctx, chatId, messageId, lang, action, err) {
     }
   }
   rows.push(...backKeyboard(t));
-  const sent = await render(ctx, chatId, messageId, lang, screen(rich, escapeHtml(text)), rows);
+  const sent = await render(ctx, chatId, messageId, lang, screen(rich, escapeHtml(fullText)), rows);
   await safeAudit(ctx, action, sent ? `error_${kind}` : `error_${kind}_send_failed`);
 }
 
@@ -2298,6 +2309,9 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
     tokenEnc: encrypted,
   };
   const existing = accounts.findIndex((a) => a.id === entry.id);
+  if (keepActive && existing < 0) {
+    return fail(t.accountPickExpired, "replace_deleted");
+  }
   if (existing >= 0) accounts[existing] = entry;
   else accounts.push(entry);
   await saveAccounts(ctx, accounts);
@@ -2496,7 +2510,7 @@ async function showWriteError(ctx, chatId, messageId, lang, action, err, backTo)
     ];
     const sent = await render(
       ctx, chatId, messageId, lang,
-      titledScreen(t.errorTitle, t.errWritePermission, ICONS.error),
+      titledScreen(t.errorTitle, t.errWritePermission + apiErrorDetail(t, err), ICONS.error),
       keyboard,
     );
     await safeAudit(ctx, action, sent ? "error_permission" : "error_permission_send_failed");
@@ -2944,8 +2958,10 @@ async function zoneAction(ctx, chatId, messageId, lang, action, parsed) {
       return sent;
     }
     if (action === "zpause") {
+      const zone = await ctx.cf.getZone(zoneId);
+      await setSel(ctx, { zonePaused: zone.paused === true, zoneName: zone.name });
       await armConfirm(ctx, "zpauseok");
-      const paused = sel.zonePaused === true;
+      const paused = zone.paused === true;
       const sent = await render(ctx, chatId, messageId, lang,
         titledScreen(`${t.zoneSingular}: ${sel.zoneName ?? ""}`,
           paused ? t.zoneResumeAsk : t.zonePauseAsk, paused ? "▶️" : "⏸️"),
@@ -3962,7 +3978,9 @@ async function showCustomDomains(ctx, chatId, messageId, lang, kind) {
     const items = (await customDomainItems(ctx, kind, target)).slice(0, 50);
     await setSel(ctx, { cdomKind: kind, cdomTarget: target });
     const keyboard = items.map((d, i) => [
-      { text: `🌐 ${truncate(d.hostname, 34)}`, callback_data: callbackData(kind === "pages" ? "pdomdel" : "wdomdel", i) },
+      { text: `🌐 ${truncate(d.hostname, 34)}`,
+        callback_data: isSelf ? callbackData("wdomains")
+          : callbackData(kind === "pages" ? "pdomdel" : "wdomdel", i) },
     ]);
     if (!isSelf) {
       keyboard.push([{ text: t.cdomAddBtn, callback_data: callbackData(kind === "pages" ? "pdomadd" : "wdomadd") }]);
@@ -4757,11 +4775,11 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
               titledScreen(t.pages, `${t.pagesCreated}\n${project.subdomain ? `\u200Fhttps://${project.subdomain}` : ""}`, "📄"),
               [[backButton(t, callbackData("pages"))]]);
           } catch (err) {
-            if (err?.kind === "permission") {
+            if (err?.kind === "permission" || err?.kind === "locked") {
               await showWriteError(ctx, chatId, null, lang, "pages_create", err, callbackData("pages"));
             } else {
               const ok = await sendText(ctx, chatId, lang,
-                titledScreen(t.pages, t.pagesCreateFailed, ICONS.error),
+                titledScreen(t.pages, t.pagesCreateFailed + apiErrorDetail(t, err), ICONS.error),
                 [[backButton(t, callbackData("pages"))]]);
               await safeAudit(ctx, "pages_create", ok ? `fail:${err?.kind ?? "generic"}` : "fail:send_failed");
             }
@@ -4821,7 +4839,7 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
             : err?.kind === "invalid" ? t.zoneBadName
             : t.zoneAddFailed;
           const ok = await sendText(ctx, chatId, lang,
-            titledScreen(t.addZoneBtn, body, ICONS.error),
+            titledScreen(t.addZoneBtn, body + apiErrorDetail(t, err), ICONS.error),
             [[backButton(t, callbackData("zones", 0))]]);
           await safeAudit(ctx, "zone_create",
             ok ? `fail:${codes[0] ?? err?.kind ?? "generic"}` : "fail:send_failed");
@@ -4862,12 +4880,12 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
           if (d.kind === "pages") await ctx.cf.addPagesDomain(d.target, hostname);
           else await ctx.cf.attachWorkerDomain(hostname, d.target, d.zoneId);
         } catch (err) {
-          if (err?.kind === "permission") {
+          if (err?.kind === "permission" || err?.kind === "locked") {
             await showWriteError(ctx, chatId, null, lang, "cdom_add", err,
               callbackData(d.kind === "pages" ? "pdomains" : "wdomains"));
           } else {
             const ok = await sendText(ctx, chatId, lang,
-              titledScreen(t.cdomBtn, t.cdomAddFailed, ICONS.error),
+              titledScreen(t.cdomBtn, t.cdomAddFailed + apiErrorDetail(t, err), ICONS.error),
               [[backButton(t, callbackData(d.kind === "pages" ? "pdomains" : "wdomains"))]]);
             await safeAudit(ctx, "cdom_add", ok ? `fail:${err?.kind ?? "generic"}` : "fail:send_failed");
           }

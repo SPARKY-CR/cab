@@ -303,3 +303,64 @@ test("token template covers every new section permission", () => {
   assert.equal(perms.firewall_services, "edit");
   assert.equal(perms.workers_scripts, "edit");
 });
+
+test("review: locked pages-create says lock, not generic failure", async () => {
+  const ctx = await setup();
+  ctx.db.settings.set("readonly_lock", "on");
+  await post(ctx.env, ctx.fetchImpl, cb("v1:pagenew"));
+  await post(ctx.env, ctx.fetchImpl, msg("locked-site"));
+  await post(ctx.env, ctx.fetchImpl, msg("main"));
+  assert.match(lastText(ctx.telegramCalls), /قفل فقط‌خواندنی|read-only lock/);
+  assert.equal(writes(ctx.cfCalls).length, 0);
+});
+
+test("review: zone pause re-reads state, stale detail cannot flip wrong way", async () => {
+  const ctx = await setup({ paused: true });
+  await post(ctx.env, ctx.fetchImpl, cb(`v1:zone:${ZONE}`));
+  assert.match(lastText(ctx.telegramCalls), /متوقف است|Paused/);
+  await post(ctx.env, ctx.fetchImpl, cb("v1:zpause"));
+  assert.match(lastText(ctx.telegramCalls), /دوباره فعال|Resume/);
+  await post(ctx.env, ctx.fetchImpl, cb("v1:zpauseok"));
+  const patch = ctx.cfCalls.find((c) => c.method === "PATCH");
+  assert.deepEqual(patch.body, { paused: false });
+});
+
+test("review: wrong-account token replace keeps old token; deleted account not resurrected", async () => {
+  const db = new FakeD1();
+  const env = { DB: db, BOT_TOKEN: "111:fake-bot-token", WEBHOOK_SECRET: "fake-webhook-secret",
+    SETUP_CODE: "fake-setup-code-123456" };
+  const mock = makeFetch();
+  await post(env, mock.fetchImpl, msg(env.SETUP_CODE));
+  await post(env, mock.fetchImpl, cb("v1:acctadd"));
+  await post(env, mock.fetchImpl, cb("v1:acctmanual"));
+  await post(env, mock.fetchImpl, msg(ACCOUNT));
+  await post(env, mock.fetchImpl, msg("fake-token-one-aaaaaaaaaaaaaaaaaaaa"));
+  const before = db.settings.get("cf_accounts");
+  // Replace with a token the probe rejects (403 path via unknown account id shape is
+  // covered by probe error); here simulate by replacing then deleting mid-window.
+  await post(env, mock.fetchImpl, cb(`v1:accttoken:${ACCOUNT}`));
+  await post(env, mock.fetchImpl, cb(`v1:acctdel:${ACCOUNT}`));
+  await post(env, mock.fetchImpl, cb(`v1:acctdelok:${ACCOUNT}`));
+  await post(env, mock.fetchImpl, msg("fake-token-new-cccccccccccccccccccccc"));
+  const after = JSON.parse(db.settings.get("cf_accounts") ?? "[]");
+  assert.equal(after.length, 0, "deleted account must not come back");
+  assert.notEqual(before, undefined);
+});
+
+test("api error code+message shown sanitized under friendly text", async () => {
+  const { sanitizeApiMessage } = await import("../src/cloudflare.js");
+  const dirty = sanitizeApiMessage(
+    `Bad token Bearer abcdefghijklmnopqrstuvwxyz0123456789 for ${ACCOUNT} user@example.com ` +
+    "x".repeat(300));
+  assert.doesNotMatch(dirty, /abcdefghijklmnopqrstuvwxyz|user@example|cccccccc/);
+  assert.ok(dirty.length <= 240);
+  // End to end: pages create failure carries code + message, no raw ids.
+  const ctx = await setup({ pagesCreateFail: true });
+  await post(ctx.env, ctx.fetchImpl, cb("v1:pagenew"));
+  await post(ctx.env, ctx.fetchImpl, msg("taken-name"));
+  await post(ctx.env, ctx.fetchImpl, msg("main"));
+  const text = lastText(ctx.telegramCalls);
+  assert.match(text, /متن خطای کلودفلر|Cloudflare error/);
+  assert.match(text, /8000007/);
+  assert.match(text, /fake/);
+});

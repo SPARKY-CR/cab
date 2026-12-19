@@ -486,7 +486,7 @@ test("browsing screens only makes GET calls", async () => {
   assert.ok(cfCalls.every((c) => c.method === "GET"));
 });
 
-test("Cloudflare 403 becomes a friendly Persian explanation, no raw dump", async () => {
+test("Cloudflare 403: friendly Persian explanation plus sanitized API code+message", async () => {
   const { env, fetchImpl, telegramCalls } = await claimedSetup({
     "/workers/scripts": {
       status: 403,
@@ -499,8 +499,8 @@ test("Cloudflare 403 becomes a friendly Persian explanation, no raw dump", async
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:workers:0"));
   const text = lastText(telegramCalls);
   assert.match(text, /اجازهٔ دیدن این بخش را ندارد/);
-  assert.ok(!text.includes("Authentication error"));
-  assert.ok(!text.includes("10000"));
+  assert.ok(text.includes("Authentication error"));
+  assert.ok(text.includes("10000"));
   assert.ok(!text.includes("fake-cf-token-xyz"));
 });
 
