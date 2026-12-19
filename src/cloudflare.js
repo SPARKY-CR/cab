@@ -48,6 +48,7 @@ const WHITELIST = [
   ["POST", new RegExp(`^/accounts/${HEX}/workers/scripts/${ID}/subdomain$`)],
   ["GET", new RegExp(`^/accounts/${HEX}/workers/routes$`)],
   ["GET", /^\/zones$/],
+  ["POST", /^\/zones$/],
   ["GET", new RegExp(`^/zones/${HEX}$`)],
   ["GET", new RegExp(`^/zones/${HEX}/dns_records$`)],
   ["POST", new RegExp(`^/zones/${HEX}/dns_records$`)],
@@ -200,7 +201,12 @@ export class CloudflareClient {
       return parsed;
     }
     if (!res.ok || !parsed || parsed.success !== true) {
-      throw new CloudflareError(classify(res.status), res.status);
+      const e = new CloudflareError(classify(res.status), res.status);
+      // Numeric API error codes only (never messages): callers map a
+      // few known codes to honest explanations.
+      e.codes = asArray(parsed?.errors)
+        .map((x) => Number(x?.code)).filter((c) => Number.isInteger(c));
+      throw e;
     }
     return parsed;
   }
@@ -399,6 +405,21 @@ export class CloudflareClient {
         status: String(z.status ?? ""),
       })),
       total: totalOf(body),
+    };
+  }
+
+  /** Add a domain (full zone, free plan by default) to this account. */
+  async createZone(name) {
+    const body = await this.request("POST", "/zones", {
+      body: { name, account: { id: this.accountId }, type: "full" },
+    });
+    const z = body.result ?? {};
+    return {
+      id: String(z.id ?? ""),
+      name: String(z.name ?? name),
+      status: String(z.status ?? "pending"),
+      plan: String(z.plan?.name ?? ""),
+      nameServers: asArray(z.name_servers).map(String),
     };
   }
 
@@ -828,6 +849,12 @@ export class CloudflareClient {
     }
     if (!rawApiAllowed(method, path, this.accountId)) throw new GuardError(method, path);
     if (!this.configured) throw new CloudflareError("config");
+    // Zone creation names its account in the body: pin it to the
+    // active account so raw mode cannot create zones elsewhere.
+    if (method === "POST" && String(path).split("?")[0] === "/zones" &&
+        body && typeof body === "object" && !Array.isArray(body)) {
+      body = { ...body, account: { id: this.accountId } };
+    }
     let res;
     try {
       res = await this.fetchImpl(`${API_BASE}${path}`, {

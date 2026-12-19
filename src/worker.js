@@ -773,6 +773,15 @@ async function onCallback(ctx, query) {
     case "zdns":
       await showDnsList(ctx, chatId, messageId, lang, 0);
       break;
+    case "znew": {
+      const t = strings(lang);
+      await ensureCfToken(ctx);
+      await inputFlow(ctx, "zone_add", "name");
+      const sent = await askScreen(ctx, chatId, messageId, lang,
+        t.addZoneBtn, ICONS.zones, t.askZoneName);
+      await safeAudit(ctx, "zone_create_wait", auditResult(ctx, sent));
+      break;
+    }
     case "zdnslist":
       await showDnsList(ctx, chatId, messageId, lang, parsed.page);
       break;
@@ -1578,6 +1587,7 @@ async function showZones(ctx, chatId, messageId, lang, page) {
         { text: `${ICONS.zones} ${truncate(z.name, 34)}`, callback_data: callbackData("zone", z.id.toLowerCase()) },
       ]);
     keyboard.push(...paginationRow(t, p, totalPages, (pg) => callbackData("zones", pg)));
+    keyboard.push([{ text: t.addZoneBtn, callback_data: callbackData("znew") }]);
     keyboard.push([backButton(t)]);
     const lines = [`<b>${t.zonesTitle}</b>`, escapeHtml(t.zonesHint)];
     if (items.length === 0) lines.push(escapeHtml(t.empty));
@@ -1791,7 +1801,7 @@ export const TOKEN_PERMISSIONS = [
   { key: "account_analytics", type: "read" },
   { key: "account_logs", type: "read" },
   { key: "audit_logs", type: "read" },
-  { key: "zone", type: "read" },
+  { key: "zone", type: "edit" },
   { key: "zone_settings", type: "edit" },
   { key: "dns", type: "edit" },
   { key: "firewall_services", type: "edit" },
@@ -2927,6 +2937,20 @@ async function showRecordDetail(ctx, chatId, messageId, lang, record) {
 const DNS_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "NS"];
 const PROXIABLE = ["A", "AAAA", "CNAME"];
 const HOSTNAME_RE = /^(@|\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/;
+
+/** Normalize a user-typed domain for zone creation, or null. */
+function normalizeZoneName(raw) {
+  let name = String(raw ?? "").trim().toLowerCase();
+  name = name.replace(/^https?:\/\//, "").replace(/\/.*$/, "")
+    .replace(/\.$/, "").replace(/^www\./, "");
+  if (!name || name.length > 253 || /[\s_@*]/.test(name)) return null;
+  const labels = name.split(".");
+  if (labels.length < 2) return null;
+  if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l) && l.length <= 63)) return null;
+  const tld = labels[labels.length - 1];
+  if (!/^[a-z]{2,}$/.test(tld) && !/^xn--[a-z0-9-]+$/.test(tld)) return null;
+  return name;
+}
 
 function validDnsName(name) {
   if (name === "@") return true;
@@ -4422,6 +4446,56 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
           titledScreen(t.access, `${t.createdDone}\n${t.accessNote}`, "🛡️"),
           [[backButton(t, callbackData("access"))]]);
         return true;
+      }
+      case "zone_add": {
+        const name = normalizeZoneName(trimmed);
+        if (!name) {
+          return fail(t.addZoneBtn, ICONS.error, t.zoneBadName, "zone_create", callbackData("zones", 0));
+        }
+        try {
+          const existing = await ctx.cf.listZones().catch(() => null);
+          if (existing?.items?.some((z) => String(z.name).toLowerCase() === name)) {
+            const ok = await sendText(ctx, chatId, lang,
+              titledScreen(t.addZoneBtn, t.zoneExists, ICONS.zones),
+              [[backButton(t, callbackData("zones", 0))]]);
+            await safeAudit(ctx, "zone_create", ok ? "fail:exists" : "fail:exists_send_failed");
+            return true;
+          }
+          const zone = await ctx.cf.createZone(name);
+          await safeAudit(ctx, "zone_create", "ok");
+          const rows = [
+            [t.domainLabel, { code: zone.name }],
+            [t.zoneStatus, zone.status === "active" ? t.zoneActive : t.zonePending],
+            [t.nameServers, zone.nameServers.length
+              ? zone.nameServers.map((ns) => ({ code: ns })) : "-"],
+          ];
+          const keyboard = [
+            ...(isZoneId(zone.id)
+              ? [[{ text: `${ICONS.zones} ${zone.name}`, callback_data: callbackData("zone", zone.id.toLowerCase()) }]]
+              : []),
+            [backButton(t, callbackData("zones", 0))],
+          ];
+          await sendText(ctx, chatId, lang,
+            detailScreen(t, lang, t.addZoneBtn.replace(/^➕\s*/u, ""), ICONS.zones, rows, t.zoneAddedNote),
+            keyboard);
+          return true;
+        } catch (err) {
+          const codes = Array.isArray(err?.codes) ? err.codes : [];
+          if (err?.kind === "permission") {
+            await showWriteError(ctx, chatId, null, lang, "zone_create", err, callbackData("zones", 0));
+            return true;
+          }
+          const body = codes.includes(1097) ? t.zoneOtherAccount
+            : codes.includes(1061) ? t.zoneExists
+            : err?.kind === "invalid" ? t.zoneBadName
+            : t.zoneAddFailed;
+          const ok = await sendText(ctx, chatId, lang,
+            titledScreen(t.addZoneBtn, body, ICONS.error),
+            [[backButton(t, callbackData("zones", 0))]]);
+          await safeAudit(ctx, "zone_create",
+            ok ? `fail:${codes[0] ?? err?.kind ?? "generic"}` : "fail:send_failed");
+          return true;
+        }
       }
       case "cont_delete": {
         if (trimmed !== d.name) {

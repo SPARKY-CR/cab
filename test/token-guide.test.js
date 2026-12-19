@@ -29,7 +29,7 @@ const REQUIRED = {
   account_analytics: "read",
   account_logs: "read",
   audit_logs: "read",
-  zone: "read",
+  zone: "edit",
   zone_settings: "edit",
   dns: "edit",
   firewall_services: "edit",

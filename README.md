@@ -17,7 +17,7 @@ Persian documentation: [README-fa.md](README-fa.md)
 Every resource opens its own detail/settings screen and is controlled
 from inside the bot: Workers (edit plain variables and secrets, upload
 new code from a .js file, create a worker from a file, routes,
-subdomain toggle, code download, delete), zones (DNS add/edit/delete,
+subdomain toggle, code download, delete), zones (add a domain with its nameservers shown for the registrar, DNS add/edit/delete,
 cache purge, development mode, SSL mode, Always Use HTTPS, minimum
 TLS, HTTP/3, Brotli, Rocket Loader), storage (create/delete D1/KV/R2
 containers, D1 read and confirmed write queries, KV value write, R2

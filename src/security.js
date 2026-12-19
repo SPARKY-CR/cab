@@ -140,6 +140,7 @@ export function parseCallback(data) {
     case "wcode":
     case "wdel":
     case "zdns":
+    case "znew":
     case "zpurge":
     case "zpurgeok":
     case "zdev":

@@ -3,6 +3,19 @@
 All notable changes to CAB are documented here.
 The format follows Keep a Changelog and the project uses semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Add-domain button in the zones list: validates the name, creates
+  a full zone on the active account, and shows the assigned name
+  servers with the registrar next step (status pending until the
+  change). Honest errors for an existing domain, a domain in
+  another account, and insufficient token permission (ready-made
+  token template button). The token template now requests Zone
+  Edit instead of Zone Read (zone creation permission), in the bot
+  and the install wizard.
+
 ## [1.0.0] - 2026-12-20
 
 ### Fixed (20 adversarial review rounds)
