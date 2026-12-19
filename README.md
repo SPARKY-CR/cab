@@ -12,6 +12,12 @@ account), and sends **no telemetry** anywhere.
 
 Persian documentation: [README-fa.md](README-fa.md)
 
+## Built entirely with AI
+
+This project was built from zero to finish with artificial
+intelligence — design, code, tests and documentation — commissioned
+and supervised by the project owner and tested on the owner's phone.
+
 ## Status: full control
 
 Every resource opens its own detail/settings screen and is controlled
