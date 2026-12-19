@@ -498,7 +498,7 @@ test("Cloudflare 403: friendly Persian explanation plus sanitized API code+messa
   });
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:workers:0"));
   const text = lastText(telegramCalls);
-  assert.match(text, /اجازهٔ دیدن این بخش را ندارد/);
+  assert.match(text, /اجازهٔ این بخش را ندارد/);
   assert.ok(text.includes("Authentication error"));
   assert.ok(text.includes("10000"));
   assert.ok(!text.includes("fake-cf-token-xyz"));

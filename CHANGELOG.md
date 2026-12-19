@@ -5,6 +5,26 @@ The format follows Keep a Changelog and the project uses semantic versioning.
 
 ## [Unreleased]
 
+### Fixed
+
+- Error classification now uses the Cloudflare error code/message,
+  not just the HTTP status: "Access is not enabled" (9999) and other
+  not-enabled services, already-exists, other-account, plan-limit
+  and invalid-token errors each get their own explanation and the
+  right remedy (dashboard enablement vs a fresh token); the
+  edit-token button no longer appears for errors a token cannot
+  fix. The Cloudflare error code renders readably as [9999] in
+  Persian. Global search reports the real failure cause instead of
+  a blanket permission guess. Persian "file sent" message fixed
+  (duplicate i18n key), and the one-time setup page is bilingual
+  (English default, Persian via ?lang=fa or Accept-Language).
+- Token template audited against every API path the bot calls and
+  Cloudflare's official template reference: removed four unneeded
+  keys (account_logs, audit_logs, logs, ssl_and_certificates) —
+  audit logs accept Account Settings Read, already requested, and
+  SSL mode rides on Zone Settings Edit. 18 keys remain, identical
+  in the bot and both wizard copies, guarded by a coverage test.
+
 ### Changed
 
 - Typed delete confirmations (worker, domain, D1/KV/R2) now accept

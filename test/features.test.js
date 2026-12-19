@@ -267,7 +267,7 @@ test("setup page: wrong code rejected, right code locks and hooks", async () => 
   const get = await handleRequest(
     new Request("https://cab.example.invalid/setup"), env, { fetchImpl });
   assert.equal(get.status, 200);
-  assert.match(await get.text(), /راه‌اندازی CAB/);
+  assert.match(await get.text(), /CAB setup/);
   const form = (code) => new Request("https://cab.example.invalid/setup", {
     method: "POST",
     body: new URLSearchParams({

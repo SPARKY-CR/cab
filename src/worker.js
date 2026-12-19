@@ -1828,9 +1828,12 @@ function apiErrorDetail(t, err) {
   const codes = Array.isArray(err?.codes) ? err.codes : [];
   const message = String(err?.apiMessage ?? "");
   if (!codes.length && !message) return "";
-  const codePart = codes.length ? `[${codes.join(", ")}] ` : "";
-  // RLM keeps the English API text from flipping the Persian line.
-  return `\n\n${t.apiErrorLead} \u200F${codePart}${message}`.trimEnd();
+  // LRM marks pin the LTR code+message so brackets never flip to
+  // "]9999[" inside a Persian line (isolates are stripped by
+  // escapeHtml as anti-spoofing; LRM survives). Harmless in English.
+  const detail = codes.length
+    ? `\u200E[${codes.join(", ")}]\u200E ${message}` : `\u200E${message}`;
+  return `\n\n${t.apiErrorLead} ${detail}`.trimEnd();
 }
 
 async function showError(ctx, chatId, messageId, lang, action, err) {
@@ -1839,6 +1842,12 @@ async function showError(ctx, chatId, messageId, lang, action, err) {
   const text =
     kind === "locked" ? t.lockBlocked
     : kind === "permission" ? t.errPermission
+    : kind === "auth_invalid" ? t.errAuthInvalid
+    : kind === "access_not_enabled" ? t.errAccessNotEnabled
+    : kind === "not_enabled" ? t.errNotEnabled
+    : kind === "already_exists" ? t.errAlreadyExists
+    : kind === "other_account" ? t.errOtherAccount
+    : kind === "plan_limit" ? t.errPlanLimit
     : kind === "not_found" ? t.errNotFound
     : kind === "rate_limit" ? t.errRateLimit
     : kind === "config" ? t.errConfig
@@ -1847,10 +1856,15 @@ async function showError(ctx, chatId, messageId, lang, action, err) {
   const fullText = text + apiErrorDetail(t, err);
   const rich = heading(t.errorTitle, ICONS.error, 1) + "\n" + quote(fullText, true) + "\n" + divider() + "\n" + footer(t.errorFooter);
   const rows = [];
-  if (!ctx.isGuest && (kind === "config" || kind === "permission")) {
+  // Remedy must match the cause: a fresh token only for genuine
+  // token problems; dashboard enablement for not-enabled services.
+  if (kind === "access_not_enabled" || kind === "not_enabled") {
+    rows.push([{ text: t.openDashboardBtn, url: "https://dash.cloudflare.com/" }]);
+  }
+  if (!ctx.isGuest && (kind === "config" || kind === "permission" || kind === "auth_invalid")) {
     rows.push([{ text: t.accountsTitle, callback_data: callbackData("token") }]);
     const acctId = ctx.cf?.accountId;
-    if (kind === "permission" && acctId) {
+    if ((kind === "permission" || kind === "auth_invalid") && acctId) {
       rows.push([{ text: t.editTokenBtn, url: editTokenUrl(acctId) }]);
     }
   }
@@ -1871,12 +1885,16 @@ const ACCOUNT_ID_RE = /^[a-f0-9]{32}$/i;
 /**
  * Every permission the bot's menus need, extracted from the API
  * guard whitelist in cloudflare.js (workers/routes, D1, KV, R2,
- * Pages, Queues, Tunnel, Access, zones/DNS/settings/cache/SSL,
- * firewall rulesets, page rules, analytics, logs/audit). Keys are
+ * Pages, Queues, Tunnel, Access, zones/DNS/settings/cache,
+ * firewall rulesets, page rules, analytics, audit). Keys are
  * Cloudflare's documented template keys; note R2 is `workers_r2`
  * (the older `workers_r2_storage` is silently dropped by the
- * dashboard) and Tunnel is `argotunnel`. No token-management,
- * billing or membership permission is ever requested.
+ * dashboard) and Tunnel is `argotunnel` (established short key,
+ * absent from the reference table). Audit logs need no extra key:
+ * the endpoint accepts Account Settings Read, already requested.
+ * SSL mode rides on Zone Settings Edit; no Logs/SSL-certificate
+ * endpoint is called, so those keys are not requested. No
+ * token-management, billing or membership permission ever.
  */
 export const TOKEN_PERMISSIONS = [
   { key: "account_settings", type: "read" },
@@ -1890,17 +1908,13 @@ export const TOKEN_PERMISSIONS = [
   { key: "argotunnel", type: "edit" },
   { key: "access", type: "edit" },
   { key: "account_analytics", type: "read" },
-  { key: "account_logs", type: "read" },
-  { key: "audit_logs", type: "read" },
   { key: "zone", type: "edit" },
   { key: "zone_settings", type: "edit" },
   { key: "dns", type: "edit" },
   { key: "firewall_services", type: "edit" },
   { key: "page_rules", type: "edit" },
   { key: "cache", type: "purge" },
-  { key: "ssl_and_certificates", type: "edit" },
   { key: "analytics", type: "read" },
-  { key: "logs", type: "read" },
 ];
 
 /**
@@ -2518,17 +2532,18 @@ function editTokenUrl(accountId) {
 async function showWriteError(ctx, chatId, messageId, lang, action, err, backTo) {
   const t = strings(lang);
   const kind = err instanceof CloudflareError ? err.kind : "generic";
-  if (kind === "permission") {
+  if (kind === "permission" || kind === "auth_invalid") {
     const keyboard = [
       [{ text: t.editTokenBtn, url: editTokenUrl(ctx.cf.accountId) }],
       [backButton(t, backTo ?? callbackData("menu"))],
     ];
+    const body = kind === "permission" ? t.errWritePermission : t.errAuthInvalid;
     const sent = await render(
       ctx, chatId, messageId, lang,
-      titledScreen(t.errorTitle, t.errWritePermission + apiErrorDetail(t, err), ICONS.error),
+      titledScreen(t.errorTitle, body + apiErrorDetail(t, err), ICONS.error),
       keyboard,
     );
-    await safeAudit(ctx, action, sent ? "error_permission" : "error_permission_send_failed");
+    await safeAudit(ctx, action, sent ? `error_${kind}` : `error_${kind}_send_failed`);
     return;
   }
   await showError(ctx, chatId, messageId, lang, action, err);
@@ -4790,7 +4805,7 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
               titledScreen(t.pages, `${t.pagesCreated}\n${project.subdomain ? `\u200Fhttps://${project.subdomain}` : ""}`, "📄"),
               [[backButton(t, callbackData("pages"))]]);
           } catch (err) {
-            if (err?.kind === "permission" || err?.kind === "locked") {
+            if (!["invalid", "generic", "not_found"].includes(err?.kind)) {
               await showWriteError(ctx, chatId, null, lang, "pages_create", err, callbackData("pages"));
             } else {
               const ok = await sendText(ctx, chatId, lang,
@@ -4845,12 +4860,13 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
           return true;
         } catch (err) {
           const codes = Array.isArray(err?.codes) ? err.codes : [];
-          if (err?.kind === "permission") {
+          if (err?.kind === "permission" || err?.kind === "auth_invalid") {
             await showWriteError(ctx, chatId, null, lang, "zone_create", err, callbackData("zones", 0));
             return true;
           }
-          const body = codes.includes(1097) ? t.zoneOtherAccount
-            : codes.includes(1061) ? t.zoneExists
+          const body = err?.kind === "other_account" || codes.includes(1097) ? t.zoneOtherAccount
+            : err?.kind === "already_exists" || codes.includes(1061) ? t.zoneExists
+            : err?.kind === "plan_limit" ? t.errPlanLimit
             : err?.kind === "invalid" ? t.zoneBadName
             : t.zoneAddFailed;
           const ok = await sendText(ctx, chatId, lang,
@@ -4895,7 +4911,7 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
           if (d.kind === "pages") await ctx.cf.addPagesDomain(d.target, hostname);
           else await ctx.cf.attachWorkerDomain(hostname, d.target, d.zoneId);
         } catch (err) {
-          if (err?.kind === "permission" || err?.kind === "locked") {
+          if (!["invalid", "generic", "not_found"].includes(err?.kind)) {
             await showWriteError(ctx, chatId, null, lang, "cdom_add", err,
               callbackData(d.kind === "pages" ? "pdomains" : "wdomains"));
           } else {
@@ -5517,7 +5533,8 @@ async function runGlobalSearch(ctx, chatId, lang, queryRaw) {
   const query = norm(queryRaw).trim().slice(0, 80);
   await ensureCfToken(ctx);
   const match = (...values) => values.some((v) => norm(v).includes(query));
-  const settled = (p) => p.then((v) => v).catch(() => null);
+  let firstError = null;
+  const settled = (p) => p.then((v) => v).catch((e) => { firstError ??= e; return null; });
   // Everything in parallel; one failing section never sinks search.
   const [workers, zones, d1, kv, r2, pages, queues, tunnels, access] =
     await Promise.all([
@@ -5534,10 +5551,9 @@ async function runGlobalSearch(ctx, chatId, lang, queryRaw) {
   const sections = [workers, zones, d1, kv, r2, pages, queues, tunnels, access];
   const failedSections = sections.filter((x) => x === null).length;
   if (failedSections === sections.length) {
-    const okFail = await sendText(ctx, chatId, lang,
-      titledScreen(t.gsearchTitle, t.errPermission, "🔍"),
-      [[{ text: t.accountsTitle, callback_data: callbackData("token") }], [backButton(t)]]);
-    await safeAudit(ctx, "gsearch", okFail ? "fail:all_sections" : "send_failed");
+    // Every section failed: report the real classified cause, not a
+    // blanket permission guess.
+    await showError(ctx, chatId, null, lang, "gsearch", firstError);
     return true;
   }
   const results = [];
@@ -5814,7 +5830,7 @@ async function showChart(ctx, chatId, messageId, lang) {
       ]);
     await safeAudit(ctx, "chart", auditResult(ctx, sent));
   } catch (err) {
-    if (err instanceof CloudflareError && err.kind === "permission") {
+    if (err instanceof CloudflareError && (err.kind === "permission" || err.kind === "auth_invalid")) {
       const sent = await render(ctx, chatId, messageId, lang,
         titledScreen(t.chartTitle, t.chartNoPerm, ICONS.lock),
         [
@@ -6552,30 +6568,68 @@ async function resolveBotToken(ctx) {
   } catch { /* no stored token: sends fail closed */ }
 }
 
-function setupHtml(error = "") {
-  const err = error ? `<p class="err">${escapeHtml(error)}</p>` : "";
-  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">` +
+const SETUP_TEXT = {
+  fa: {
+    title: "CAB — راه‌اندازی", heading: "🚕 راه‌اندازی CAB",
+    intro: "توکن ربات تلگرام و کد راه‌اندازی را وارد کن. بعد از ثبت، این صفحه قفل می‌شود و وب‌هوک خودکار وصل می‌شود. توکن رمزنگاری‌شده ذخیره می‌شود و در هیچ لاگی نمی‌آید.",
+    botToken: "توکن ربات", setupCode: "کد راه‌اندازی", submit: "ثبت و قفل‌کردن",
+    doneTitle: "✅ راه‌اندازی تمام شد",
+    doneBody: "حالا در تلگرام به ربات پیام بده و کد راه‌اندازی را بفرست تا صاحب ربات ثبت شود. این صفحه دیگر باز نمی‌شود.",
+    switchLabel: "English", switchLang: "en",
+  },
+  en: {
+    title: "CAB — Setup", heading: "🚕 CAB setup",
+    intro: "Enter the Telegram bot token and the setup code. After saving, this page locks and the webhook is connected automatically. The token is stored encrypted and never logged.",
+    botToken: "Bot token", setupCode: "Setup code", submit: "Save and lock",
+    doneTitle: "✅ Setup complete",
+    doneBody: "Now message the bot in Telegram and send the setup code to register as its owner. This page will not open again.",
+    switchLabel: "فارسی", switchLang: "fa",
+  },
+};
+const SETUP_ERRORS = {
+  hookSecret: ["تنظیمات سرور کامل نیست: رمز وب‌هوک باید دست‌کم ۱۶ نویسهٔ ساده باشد.", "Server settings are incomplete: the webhook secret must be at least 16 simple characters."],
+  formUnreadable: ["فرم خوانده نشد.", "The form could not be read."],
+  tokenMismatch: ["توکن واردشده با توکن تنظیم‌شدهٔ سرور یکی نیست.", "The entered token does not match the token configured on the server."],
+  formInvalid: ["فرم درست نیست.", "The form is invalid."],
+  codeWrong: ["کد راه‌اندازی درست نیست.", "The setup code is wrong."],
+  tokenInvalid: ["توکن ربات درست نیست.", "The bot token is invalid."],
+  tokenRejected: ["تلگرام این توکن را قبول نکرد.", "Telegram rejected this token."],
+  webhookFailed: ["وصل‌کردن وب‌هوک نشد؛ دوباره امتحان کن.", "Connecting the webhook failed; try again."],
+  temporary: ["خطای موقت؛ دوباره امتحان کن.", "Temporary error; try again."],
+};
+function setupLang(request) {
+  const q = new URL(request.url).searchParams.get("lang");
+  if (q === "en" || q === "fa") return q;
+  const accept = String(request.headers.get("accept-language") ?? "").toLowerCase();
+  return accept.startsWith("fa") ? "fa" : "en";
+}
+function setupHtml(lang = "en", errorKey = "") {
+  const t = SETUP_TEXT[lang] ?? SETUP_TEXT.en;
+  const errText = errorKey ? SETUP_ERRORS[errorKey]?.[lang === "fa" ? 0 : 1] ?? "" : "";
+  const err = errText ? `<p class="err">${escapeHtml(errText)}</p>` : "";
+  const dir = lang === "fa" ? "rtl" : "ltr";
+  return `<!doctype html><html lang="${lang}" dir="${dir}"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
-    `<title>CAB — راه‌اندازی</title><style>body{font-family:system-ui,sans-serif;` +
+    `<title>${t.title}</title><style>body{font-family:system-ui,sans-serif;` +
     `max-width:28rem;margin:2rem auto;padding:1rem;line-height:1.9}` +
     `input{width:100%;padding:.6rem;margin:.3rem 0 1rem;box-sizing:border-box}` +
     `button{width:100%;padding:.7rem}.err{color:#b00020}</style></head><body>` +
-    `<h1>🚕 راه‌اندازی CAB</h1>${err}` +
-    `<p>توکن ربات تلگرام و کد راه‌اندازی را وارد کن. بعد از ثبت، این صفحه قفل می‌شود ` +
-    `و وب‌هوک خودکار وصل می‌شود. توکن رمزنگاری‌شده ذخیره می‌شود و در هیچ لاگی نمی‌آید.</p>` +
-    `<form method="post" action="/setup">` +
-    `<label>توکن ربات<input name="bot_token" type="password" autocomplete="off" required></label>` +
-    `<label>کد راه‌اندازی<input name="setup_code" type="password" autocomplete="off" required></label>` +
-    `<button type="submit">ثبت و قفل‌کردن</button></form></body></html>`;
+    `<p><a href="/setup?lang=${t.switchLang}">${t.switchLabel}</a></p>` +
+    `<h1>${t.heading}</h1>${err}<p>${t.intro}</p>` +
+    `<form method="post" action="/setup?lang=${lang}">` +
+    `<label>${t.botToken}<input name="bot_token" type="password" autocomplete="off" required></label>` +
+    `<label>${t.setupCode}<input name="setup_code" type="password" autocomplete="off" required></label>` +
+    `<button type="submit">${t.submit}</button></form></body></html>`;
 }
 
-function setupDoneHtml() {
-  return `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">` +
+function setupDoneHtml(lang = "en") {
+  const t = SETUP_TEXT[lang] ?? SETUP_TEXT.en;
+  const dir = lang === "fa" ? "rtl" : "ltr";
+  return `<!doctype html><html lang="${lang}" dir="${dir}"><head><meta charset="utf-8">` +
     `<meta name="viewport" content="width=device-width,initial-scale=1">` +
     `<title>CAB</title></head><body style="font-family:system-ui,sans-serif;` +
     `max-width:28rem;margin:2rem auto;padding:1rem;line-height:1.9">` +
-    `<h1>✅ راه‌اندازی تمام شد</h1><p>حالا در تلگرام به ربات پیام بده و کد راه‌اندازی را بفرست ` +
-    `تا صاحب ربات ثبت شود. این صفحه دیگر باز نمی‌شود.</p></body></html>`;
+    `<h1>${t.doneTitle}</h1><p>${t.doneBody}</p></body></html>`;
 }
 
 /**
@@ -6595,6 +6649,7 @@ async function handleSetupPage(request, env, deps = {}) {
   // before this page existed) must not keep a live setup door: the
   // setup code is burned for claiming, so it must not work here either.
   if (await store.getOwnerId()) return silent(404);
+  const lang = setupLang(request);
   const html = (body, status = 200) => new Response(body, {
     status,
     headers: {
@@ -6609,9 +6664,9 @@ async function handleSetupPage(request, env, deps = {}) {
   // before anything is stored or registered.
   const hookSecret = typeof env.WEBHOOK_SECRET === "string" ? env.WEBHOOK_SECRET.trim() : "";
   if (!/^[A-Za-z0-9_-]{16,256}$/.test(hookSecret)) {
-    return html(setupHtml("تنظیمات سرور کامل نیست: رمز وب‌هوک باید دست‌کم ۱۶ نویسهٔ ساده باشد."), 500);
+    return html(setupHtml(lang, "hookSecret"), 500);
   }
-  if (request.method === "GET") return html(setupHtml());
+  if (request.method === "GET") return html(setupHtml(lang));
   const originHeader = request.headers.get("origin");
   if (originHeader && originHeader !== new URL(request.url).origin) {
     return silent(403);
@@ -6625,26 +6680,26 @@ async function handleSetupPage(request, env, deps = {}) {
     return silent(429);
   }
   let form;
-  try { form = await request.formData(); } catch { return html(setupHtml("فرم خوانده نشد."), 400); }
+  try { form = await request.formData(); } catch { return html(setupHtml(lang, "formUnreadable"), 400); }
   const givenCode = String(form.get("setup_code") ?? "").trim();
   const envBotToken = String(env.BOT_TOKEN ?? "").replace(/\s+/g, "");
   const formBotToken = String(form.get("bot_token") ?? "").replace(/\s+/g, "");
   if (envBotToken && formBotToken && formBotToken !== envBotToken) {
-    return html(setupHtml("توکن واردشده با توکن تنظیم‌شدهٔ سرور یکی نیست."), 400);
+    return html(setupHtml(lang, "tokenMismatch"), 400);
   }
   const botToken = formBotToken || envBotToken;
   if (givenCode.length > 256 || botToken.length > 256) {
-    return html(setupHtml("فرم درست نیست."), 400);
+    return html(setupHtml(lang, "formInvalid"), 400);
   }
   if (!timingSafeEqual(givenCode, code)) {
-    return html(setupHtml("کد راه‌اندازی درست نیست."), 403);
+    return html(setupHtml(lang, "codeWrong"), 403);
   }
   if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(botToken)) {
-    return html(setupHtml("توکن ربات درست نیست."), 400);
+    return html(setupHtml(lang, "tokenInvalid"), 400);
   }
   const tg = new TelegramClient({ token: botToken, fetchImpl });
   const meOk = await tg.call("getMe", {});
-  if (!meOk) return html(setupHtml("تلگرام این توکن را قبول نکرد."), 400);
+  if (!meOk) return html(setupHtml(lang, "tokenRejected"), 400);
   // Atomic one-time claim: concurrent POSTs / Telegram claim race
   // cannot replace the bot token after setup. Any failure rolls the
   // claim and the stored token back, so the page stays retryable.
@@ -6666,14 +6721,14 @@ async function handleSetupPage(request, env, deps = {}) {
     });
     if (!hookOk) {
       await store.deleteSettings(["setup_done", "setup_bot_token_enc"]);
-      return html(setupHtml("وصل‌کردن وب‌هوک نشد؛ دوباره امتحان کن."), 502);
+      return html(setupHtml(lang, "webhookFailed"), 502);
     }
   } catch {
     await store.deleteSettings(["setup_done", "setup_bot_token_enc"]).catch(() => {});
-    return html(setupHtml("خطای موقت؛ دوباره امتحان کن."), 502);
+    return html(setupHtml(lang, "temporary"), 502);
   }
   await store.audit("setup_page", "ok", now()).catch(() => {});
-  return html(setupDoneHtml());
+  return html(setupDoneHtml(lang));
 }
 
 // ---------------------------------------------------------- cron

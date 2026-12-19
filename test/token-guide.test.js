@@ -27,17 +27,13 @@ const REQUIRED = {
   argotunnel: "edit",
   access: "edit",
   account_analytics: "read",
-  account_logs: "read",
-  audit_logs: "read",
   zone: "edit",
   zone_settings: "edit",
   dns: "edit",
   firewall_services: "edit",
   page_rules: "edit",
   cache: "purge",
-  ssl_and_certificates: "edit",
   analytics: "read",
-  logs: "read",
 };
 
 function makeEnv(db, overrides = {}) {

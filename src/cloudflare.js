@@ -20,7 +20,9 @@ export class GuardError extends Error {
 export const ReadOnlyGuardError = GuardError;
 
 export class CloudflareError extends Error {
-  // kind: "permission" | "not_found" | "rate_limit" | "config" | "generic"
+  // kind: "permission" | "auth_invalid" | "access_not_enabled" |
+  // "not_enabled" | "already_exists" | "other_account" | "plan_limit" |
+  // "not_found" | "rate_limit" | "invalid" | "config" | "locked" | "generic"
   constructor(kind, status = 0) {
     super(`cloudflare error: ${kind}`);
     this.name = "CloudflareError";
@@ -201,7 +203,7 @@ export class CloudflareClient {
       throw new CloudflareError("generic", res.status);
     }
     if (raw || bytes) {
-      if (!res.ok) throw new CloudflareError(classify(res.status), res.status);
+      if (!res.ok) throw await apiErrorFromBody(res, this.token);
       if (bytes) return typeof res.arrayBuffer === "function" ? await res.arrayBuffer() : new ArrayBuffer(0);
       return typeof res.text === "function" ? await res.text() : "";
     }
@@ -215,21 +217,27 @@ export class CloudflareClient {
     // REST {success,result} envelope.
     if (path === "/graphql") {
       if (!res.ok || !parsed || parsed.errors?.length || !parsed.data) {
-        const msg = JSON.stringify(parsed?.errors ?? "");
-        const kind = res.status === 401 || res.status === 403 ||
-          /auth|permission|forbidden|not authorized/i.test(msg)
-          ? "permission" : classify(res.status);
-        const e = new CloudflareError(kind, res.status);
-        e.apiMessage = sanitizeApiMessage(parsed?.errors?.[0]?.message);
+        const first = asArray(parsed?.errors)[0] ?? {};
+        const codes = asArray(parsed?.errors)
+          .map((x) => Number(x?.extensions?.code ?? x?.code))
+          .filter((c) => Number.isInteger(c));
+        const message = String(first?.message ?? "");
+        const e = new CloudflareError(
+          classifyError(res.status, codes, message), res.status);
+        e.codes = codes;
+        e.apiMessage = sanitizeApiMessage(message);
         if (this.token) e.apiMessage = e.apiMessage.split(this.token).join("…");
         throw e;
       }
       return parsed;
     }
     if (!res.ok || !parsed || parsed.success !== true) {
-      const e = new CloudflareError(classify(res.status), res.status);
-      e.codes = asArray(parsed?.errors)
+      const codes = asArray(parsed?.errors)
         .map((x) => Number(x?.code)).filter((c) => Number.isInteger(c));
+      const rawMessage = String(asArray(parsed?.errors)[0]?.message ?? "");
+      const e = new CloudflareError(
+        classifyError(res.status, codes, rawMessage), res.status);
+      e.codes = codes;
       // Sanitized first API message for display under the friendly
       // text: no tokens, ids, emails or control/bidi characters.
       e.apiMessage = sanitizeApiMessage(asArray(parsed?.errors)[0]?.message);
@@ -953,7 +961,7 @@ export class CloudflareClient {
     }
     if (res.status >= 300 && res.status < 400) throw new CloudflareError("generic", res.status);
     const text = typeof res.text === "function" ? await res.text() : "";
-    if (!res.ok) throw new CloudflareError(classify(res.status), res.status);
+    if (!res.ok) throw apiErrorFromText(res.status, text, this.token);
     return text;
   }
 }
@@ -1068,4 +1076,57 @@ function classify(status) {
   if (status === 429) return "rate_limit";
   if (status === 400 || status === 409 || status === 422) return "invalid";
   return "generic";
+}
+
+/**
+ * Classify by Cloudflare error code/message first, HTTP status last.
+ * Status alone lies: e.g. 403 code 9999 "Access is not enabled" is a
+ * dashboard bootstrap step, not a missing token permission, and a
+ * fresh token cannot fix it.
+ */
+export function classifyError(status, codes = [], message = "") {
+  const msg = String(message ?? "");
+  const has = (...list) => list.some((c) => codes.includes(c));
+  if (has(9999) || /access\.api\.error\.not_enabled|access is not enabled/i.test(msg)) {
+    return "access_not_enabled";
+  }
+  if (/is not enabled|not enabled.*dashboard|enable [^.]*in the [^.]*dashboard/i.test(msg)) {
+    return "not_enabled";
+  }
+  if (has(1097) || /another (cloudflare )?account|different account/i.test(msg)) {
+    return "other_account";
+  }
+  if (has(1061, 81057, 81058) ||
+      /already exists|already taken|identical record|duplicate/i.test(msg)) {
+    return "already_exists";
+  }
+  if (/quota|limit exceeded|exceeded[^.]*limit|not entitled|plan[^.]*(upgrade|required)|subscription[^.]*required|maximum number|too many (zones|workers|buckets|namespaces|databases|projects|queues|tunnels|applications)/i.test(msg)) {
+    return "plan_limit";
+  }
+  if (has(9109, 9106, 9107, 6003, 6111) ||
+      /unauthorized to access requested resource|invalid access token|missing authorization|malformed authorization/i.test(msg)) {
+    return "auth_invalid";
+  }
+  if (has(10000) || /authentication error/i.test(msg)) return "permission";
+  return classify(status);
+}
+
+/** Build a classified error from a raw/bytes response body. */
+async function apiErrorFromBody(res, token) {
+  let text = "";
+  try { text = typeof res.text === "function" ? await res.text() : ""; } catch { text = ""; }
+  return apiErrorFromText(res.status, text, token);
+}
+
+function apiErrorFromText(status, text, token) {
+  let parsed = null;
+  try { parsed = JSON.parse(String(text ?? "")); } catch { parsed = null; }
+  const codes = asArray(parsed?.errors)
+    .map((x) => Number(x?.code)).filter((c) => Number.isInteger(c));
+  const rawMessage = String(asArray(parsed?.errors)[0]?.message ?? "");
+  const e = new CloudflareError(classifyError(status, codes, rawMessage), status);
+  e.codes = codes;
+  e.apiMessage = sanitizeApiMessage(rawMessage);
+  if (token) e.apiMessage = e.apiMessage.split(token).join("…");
+  return e;
 }
