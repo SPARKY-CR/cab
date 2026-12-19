@@ -140,7 +140,7 @@ test("pages create: button, name+branch flow, POST body, honest failure", async 
   assert.match(lastText(ctx3.telegramCalls), /انجام نشد|failed/);
 });
 
-test("zone pause toggles with confirm; delete needs typed name", async () => {
+test("zone pause toggles with confirm; delete needs typed confirm", async () => {
   const ctx = await setup();
   await post(ctx.env, ctx.fetchImpl, cb(`v1:zone:${ZONE}`));
   const btns = lastButtons(ctx.telegramCalls).map((b) => b.callback_data);
@@ -162,7 +162,7 @@ test("zone pause toggles with confirm; delete needs typed name", async () => {
   assert.ok(!ctx.cfCalls.some((c) => c.method === "DELETE"));
   await post(ctx.env, ctx.fetchImpl, cb(`v1:zone:${ZONE}`));
   await post(ctx.env, ctx.fetchImpl, cb("v1:zdel"));
-  await post(ctx.env, ctx.fetchImpl, msg("alpha.example"));
+  await post(ctx.env, ctx.fetchImpl, msg("CONFIRM"));
   assert.ok(ctx.cfCalls.some((c) => c.method === "DELETE" && c.url.endsWith(`/zones/${ZONE}`)));
 });
 
@@ -363,4 +363,41 @@ test("api error code+message shown sanitized under friendly text", async () => {
   assert.match(text, /متن خطای کلودفلر|Cloudflare error/);
   assert.match(text, /8000007/);
   assert.match(text, /fake/);
+});
+
+test("confirm word variants work; stale typed flow dies on navigation", async () => {
+  for (const word of ["تأیید", "تایید", " confirm ", "Confirm"]) {
+    const ctx = await setup();
+    await post(ctx.env, ctx.fetchImpl, cb(`v1:zone:${ZONE}`));
+    await post(ctx.env, ctx.fetchImpl, cb("v1:zdel"));
+    assert.match(lastText(ctx.telegramCalls), /alpha\.example/);
+    assert.match(lastText(ctx.telegramCalls), /تأیید|confirm/);
+    await post(ctx.env, ctx.fetchImpl, msg(word));
+    assert.ok(ctx.cfCalls.some((c) => c.method === "DELETE" &&
+      c.url.endsWith(`/zones/${ZONE}`)), word);
+  }
+  // Exact name alone no longer confirms.
+  const ctx = await setup();
+  await post(ctx.env, ctx.fetchImpl, cb(`v1:zone:${ZONE}`));
+  await post(ctx.env, ctx.fetchImpl, cb("v1:zdel"));
+  await post(ctx.env, ctx.fetchImpl, msg("alpha.example"));
+  assert.ok(!ctx.cfCalls.some((c) => c.method === "DELETE"));
+  // Abandoning the delete screen by navigating away kills the typed
+  // flow: a later «تأیید» must not delete anything.
+  const ctx2 = await setup();
+  await post(ctx2.env, ctx2.fetchImpl, cb(`v1:zone:${ZONE}`));
+  await post(ctx2.env, ctx2.fetchImpl, cb("v1:zdel"));
+  await post(ctx2.env, ctx2.fetchImpl, cb("v1:zones:0"));
+  await post(ctx2.env, ctx2.fetchImpl, msg("تأیید"));
+  assert.ok(!ctx2.cfCalls.some((c) => c.method === "DELETE"));
+  // A pending button-confirm and a typed flow replace each other:
+  // arming pause-confirm, then starting zone-delete, then tapping the
+  // stale pause button must not pause.
+  const ctx3 = await setup();
+  await post(ctx3.env, ctx3.fetchImpl, cb(`v1:zone:${ZONE}`));
+  await post(ctx3.env, ctx3.fetchImpl, cb("v1:zpause"));
+  await post(ctx3.env, ctx3.fetchImpl, cb("v1:zdel"));
+  ctx3.cfCalls.length = 0;
+  await post(ctx3.env, ctx3.fetchImpl, cb("v1:zpauseok"));
+  assert.equal(writes(ctx3.cfCalls).length, 0);
 });

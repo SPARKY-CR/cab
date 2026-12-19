@@ -5,6 +5,16 @@ The format follows Keep a Changelog and the project uses semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Typed delete confirmations (worker, domain, D1/KV/R2) now accept
+  «تأیید» / «تایید» / "confirm" instead of the exact resource name;
+  the confirmation screen still shows the target name and warning,
+  stays one-time, target+account-bound, and expires in 2 minutes.
+  Navigating away abandons a pending typed flow, and a typed flow
+  and a button confirmation replace each other, so a stale flow can
+  never consume a later message.
+
 ### Added
 
 - Add-domain button in the zones list: validates the name, creates
@@ -16,7 +26,7 @@ The format follows Keep a Changelog and the project uses semantic versioning.
   Edit instead of Zone Read (zone creation permission), in the bot
   and the install wizard.
 - Pages project creation (name + production branch), zone
-  pause/resume and zone deletion (typed-name confirmation with a
+  pause/resume and zone deletion (typed «تأیید»/confirm with a
   clear warning), firewall-rule deletion, worker and Pages custom
   domains (list, add by picking a zone then a subdomain, detach
   with confirmation), and search in the zones list.

@@ -410,7 +410,7 @@ test("worker routes: list, add, delete with confirmation", async () => {
 
 // ------------------------------------------------------------- containers
 
-test("create D1/KV/R2 and delete with typed name; CAB db protected", async () => {
+test("create D1/KV/R2 and delete with typed confirm; CAB db protected", async () => {
   const { env, fetchImpl, telegramCalls, cfCalls } = await setup();
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:d1new"));
   await post(env, fetchImpl, messageUpdate(OWNER, "new-db"));
@@ -422,14 +422,14 @@ test("create D1/KV/R2 and delete with typed name; CAB db protected", async () =>
   await post(env, fetchImpl, messageUpdate(OWNER, "new-bucket"));
   assert.ok(cfCalls.some((c) => c.method === "POST" && c.url.includes("/r2/buckets")));
 
-  // Delete fake-db (index 1) needs exact typed name.
+  // Delete fake-db (index 1) needs the typed confirm word.
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:d1sel:1"));
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:contdel"));
   await post(env, fetchImpl, messageUpdate(OWNER, "wrong"));
   assert.ok(!cfCalls.some((c) => c.method === "DELETE"));
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:d1sel:1"));
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:contdel"));
-  await post(env, fetchImpl, messageUpdate(OWNER, "fake-db"));
+  await post(env, fetchImpl, messageUpdate(OWNER, "تایید"));
   assert.ok(cfCalls.some((c) => c.method === "DELETE" && c.url.includes("/d1/database/fake-uuid-1")));
 
   // CAB's own database cannot be deleted.

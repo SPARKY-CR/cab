@@ -212,17 +212,17 @@ test("worker code download sends a document", async () => {
   assert.ok(telegramCalls.some((c) => c.method === "sendDocument"));
 });
 
-test("worker delete needs exact typed name within the window", async () => {
+test("worker delete needs typed confirm word within the window", async () => {
   const { env, fetchImpl, telegramCalls, cfCalls } = await setup();
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:wk:1"));
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:wdel"));
   await post(env, fetchImpl, messageUpdate(OWNER, "wrong-name"));
   assert.ok(!cfCalls.some((c) => c.method === "DELETE"));
   assert.match(lastText(telegramCalls), /حذف نشد/);
-  // Again, correct name this time.
+  // Again, confirm word this time (exact name no longer needed).
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:wk:1"));
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:wdel"));
-  await post(env, fetchImpl, messageUpdate(OWNER, "fake-worker"));
+  await post(env, fetchImpl, messageUpdate(OWNER, " تأیید "));
   assert.ok(cfCalls.some((c) => c.method === "DELETE" && c.url.includes("/workers/scripts/fake-worker")));
 });
 
@@ -231,7 +231,7 @@ test("worker delete confirmation expires after 2 minutes", async () => {
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:wk:1"));
   await post(env, fetchImpl, callbackUpdate(OWNER, "v1:wdel"));
   nowMs += 2 * 60 * 1000 + 1;
-  await post(env, fetchImpl, messageUpdate(OWNER, "fake-worker"));
+  await post(env, fetchImpl, messageUpdate(OWNER, "confirm"));
   assert.ok(!cfCalls.some((c) => c.method === "DELETE"));
 });
 

@@ -43,7 +43,7 @@ owner-confirmed step.
 
 Safety rails: the Cloudflare client only builds whitelisted
 method+path pairs, deletes always need a separate confirmation
-(worker delete needs the exact name typed within 2 minutes), the
+(worker, domain and D1/KV/R2 deletes need «تأیید»/confirm typed within 2 minutes), the
 bot's own worker cannot be deleted, disabled or edited from inside
 the bot, and its own D1 database cannot be deleted there either,
 secret values are never shown, and a read-only token's 403 becomes a

@@ -491,6 +491,11 @@ async function onCallback(ctx, query) {
   }
   const messageId = message.message_id;
   let lang = await ctx.store.getLanguage();
+  // Navigating away abandons a pending typed flow: the next text the
+  // user sends must not be consumed by a flow they already left.
+  if (!["fok", "flowcancel", "dnstype", "dnsproxy", "flowok", "fwaction", "redirstatus"].includes(parsed.action)) {
+    await ctx.store.deleteSetting(stateKey(ctx, "flow"));
+  }
 
   switch (parsed.action) {
     case "menu": {
@@ -2382,7 +2387,7 @@ function maskId(id) {
 // under Telegram's 64-byte cap and tampered buttons can only point at
 // real list entries. Multi-step flows live in settings "flow" with an
 // expiry. Deletes always need a separate confirmation; worker delete
-// needs the exact name typed within 2 minutes.
+// needs «تأیید»/confirm typed within 2 minutes.
 
 const FLOW_MS = 5 * 60 * 1000;
 const CONFIRM_MS = 2 * 60 * 1000;
@@ -2413,8 +2418,16 @@ async function getFlow(ctx) {
     return null;
   }
 }
+/** Typed confirmation word: «تأیید» / «تایید» / "confirm". */
+function isConfirmWord(text) {
+  const w = String(text ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+  return ["تأیید", "تایید", "تأييد", "تاييد", "confirm"].includes(w);
+}
 async function setFlow(ctx, flow) {
   if (!flow) return ctx.store.deleteSetting(stateKey(ctx, "flow"));
+  // A new typed flow replaces any pending button confirmation, so a
+  // stale confirm can never fire while the user is in another flow.
+  await ctx.store.deleteSetting(stateKey(ctx, "confirm"));
   if (["input", "sql", "raw", "wdel", "dns"].includes(flow.kind)) {
     if (!flow.account) flow.account = await currentAccountKey(ctx);
     if (!flow.nonce) flow.nonce = flowNonce();
@@ -2462,6 +2475,8 @@ function flowNonce() {
 }
 /** Arm a one-time, 2-minute, target+account-bound confirmation. */
 async function armConfirm(ctx, okAction, extra=""){
+  // A button confirmation replaces any pending typed flow.
+  await ctx.store.deleteSetting(stateKey(ctx, "flow"));
   await ctx.store.setSetting(stateKey(ctx, "confirm"), JSON.stringify({action:okAction, extra, sel:canon(await getSel(ctx)), account:await currentAccountKey(ctx), until:ctx.now()+CONFIRM_MS}));
 }
 /** Consume it: stale/direct/reused/wrong-target confirms never execute. */
@@ -2979,7 +2994,7 @@ async function zoneAction(ctx, chatId, messageId, lang, action, parsed) {
       return showZoneDetail(ctx, chatId, messageId, lang, zoneId);
     }
     if (action === "zdel") {
-      // Two-step: this button, then typing the exact domain name.
+      // Two-step: this button, then typing «تأیید»/confirm.
       // The flow is account-bound by setFlow and expires in 2 minutes.
       await setFlow(ctx, {
         kind: "input", purpose: "zone_delete", step: "typed",
@@ -3491,7 +3506,7 @@ async function handleFlowMessage(ctx, chatId, messageId, text, lang, message = {
   }
 
   if (flow.kind === "wdel") {
-    if (trimmed !== flow.name) {
+    if (!isConfirmWord(trimmed)) {
       const ok = await sendText(ctx, chatId, lang,
         titledScreen(t.deleteWorkerBtn, t.confirmMismatch, ICONS.error),
         await mainMenuKeyboard(ctx, t));
@@ -4847,7 +4862,7 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
         }
       }
       case "zone_delete": {
-        if (trimmed.toLowerCase() !== String(d.name).toLowerCase()) {
+        if (!isConfirmWord(trimmed)) {
           const ok = await sendText(ctx, chatId, lang,
             titledScreen(t.zoneDeleteBtn, t.confirmMismatch, ICONS.error),
             [[backButton(t, callbackData("zones", 0))]]);
@@ -4898,7 +4913,7 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
         return true;
       }
       case "cont_delete": {
-        if (trimmed !== d.name) {
+        if (!isConfirmWord(trimmed)) {
           const ok = await sendText(ctx, chatId, lang,
             titledScreen(t.deleteBtn, t.confirmMismatch, ICONS.error),
             [[backButton(t)]]);
