@@ -410,6 +410,7 @@ const GUEST_CALLBACKS = new Set([
   "tunnels", "access", "pageidx", "queueidx", "tunidx", "accidx",
   "fw", "fwrs", "fwrule", "redir", "rediridx", "analytics",
   "pagedeps", "depidx", "gsearch", "gopen", "chart", "flowcancel",
+  "wdomains", "pdomains",
 ]);
 
 async function guestMessage(ctx, chatId, lang, command) {
@@ -602,6 +603,7 @@ async function onCallback(ctx, query) {
       }
       await ctx.store.setSetting("token_wait_until", String(ctx.now() + TOKEN_WAIT_MS));
       await ctx.store.setSetting("token_wait_target", entryId);
+      await ctx.store.deleteSetting("token_wait_keep");
       const sent = await render(
         ctx, chatId, messageId, lang,
         tokenGuideScreen(t, t.tokenTitle, t.tokenAsk, entryId),
@@ -676,6 +678,26 @@ async function onCallback(ctx, query) {
         break;
       }
       await finishAccountAdd(ctx, chatId, lang, token, choice.id, choice.name, true);
+      break;
+    }
+    case "accttoken": {
+      const t = strings(lang);
+      const accounts = await loadAccounts(ctx);
+      const account = accounts.find((a) => a.id === parsed.accountId);
+      if (!account) { await showTokenPage(ctx, chatId, messageId, lang); break; }
+      await setFlow(ctx, null);
+      await ctx.store.deleteSetting("acct_wait");
+      await ctx.store.setSetting("token_wait_until", String(ctx.now() + TOKEN_WAIT_MS));
+      await ctx.store.setSetting("token_wait_target", account.id);
+      // Replacing a non-active account's token must not switch active.
+      await ctx.store.setSetting("token_wait_keep", "1");
+      const sent = await render(
+        ctx, chatId, messageId, lang,
+        tokenGuideScreen(t, t.accountsTitle,
+          t.tokenReplaceAsk(truncate(account.name || maskId(account.id), 60)), account.id, "✏️"),
+        tokenGuideKeyboard(t, account.id, [[backButton(t, callbackData("token"))]]),
+      );
+      await safeAudit(ctx, "token_replace_wait", auditResult(ctx, sent));
       break;
     }
     case "acctsel": {
@@ -787,6 +809,9 @@ async function onCallback(ctx, query) {
       break;
     case "zpurge":
     case "zpurgeok":
+    case "zpause":
+    case "zpauseok":
+    case "zdel":
     case "zdev":
     case "zssl":
     case "sslset":
@@ -986,6 +1011,40 @@ async function onCallback(ctx, query) {
       }
       break;
     }
+    case "fwdel":
+    case "fwdelok":
+      await firewallDelete(ctx, chatId, messageId, lang, parsed.action);
+      break;
+    case "wdomains":
+      await showCustomDomains(ctx, chatId, messageId, lang, "worker");
+      break;
+    case "pdomains":
+      await showCustomDomains(ctx, chatId, messageId, lang, "pages");
+      break;
+    case "wdomadd":
+      await pickCustomDomainZone(ctx, chatId, messageId, lang, "worker");
+      break;
+    case "pdomadd":
+      await pickCustomDomainZone(ctx, chatId, messageId, lang, "pages");
+      break;
+    case "wdomzone":
+      await startCustomDomainFlow(ctx, chatId, messageId, lang, "worker", parsed.index);
+      break;
+    case "pdomzone":
+      await startCustomDomainFlow(ctx, chatId, messageId, lang, "pages", parsed.index);
+      break;
+    case "wdomdel":
+      await customDomainDelete(ctx, chatId, messageId, lang, "worker", parsed.index);
+      break;
+    case "pdomdel":
+      await customDomainDelete(ctx, chatId, messageId, lang, "pages", parsed.index);
+      break;
+    case "wdomdelok":
+      await customDomainDeleteOk(ctx, chatId, messageId, lang, "worker");
+      break;
+    case "pdomdelok":
+      await customDomainDeleteOk(ctx, chatId, messageId, lang, "pages");
+      break;
     case "redir":
       await showRedirects(ctx, chatId, messageId, lang);
       break;
@@ -1063,6 +1122,7 @@ async function onCallback(ctx, query) {
     case "fok":
       await flowConfirm(ctx, chatId, messageId, lang, parsed.nonce);
       break;
+    case "pagenew":
     case "d1new":
     case "kvnew":
     case "r2new":
@@ -1576,7 +1636,14 @@ async function showZones(ctx, chatId, messageId, lang, page) {
   const t = strings(lang);
   await ensureCfToken(ctx);
   try {
-    const { items, total } = await ctx.cf.listZones();
+    const [{ items: allItems, total }, queryRaw] = await Promise.all([
+      ctx.cf.listZones(),
+      ctx.store.getSetting(`search_zones${ctx.isGuest ? "_guest" : ""}`),
+    ]);
+    const query = String(queryRaw ?? "").trim();
+    const items = query
+      ? allItems.filter((z) => z.name.toLowerCase().includes(query.toLowerCase()))
+      : allItems;
     const { slice, page: p, totalPages } = paginate(items, page);
     // Only conforming zone ids become buttons; a malformed id would
     // produce callback data parseCallback rejects (dead button) or
@@ -1588,8 +1655,15 @@ async function showZones(ctx, chatId, messageId, lang, page) {
       ]);
     keyboard.push(...paginationRow(t, p, totalPages, (pg) => callbackData("zones", pg)));
     keyboard.push([{ text: t.addZoneBtn, callback_data: callbackData("znew") }]);
-    keyboard.push([backButton(t)]);
+    keyboard.push([
+      { text: `🔍 ${t.searchBtn}`, callback_data: callbackData("search", "zones") },
+      { text: `🔄 ${t.refreshBtn}`, callback_data: callbackData("list", "zones") },
+      ...(query ? [{ text: `✖️ ${t.searchClearBtn}`, callback_data: callbackData("searchclear", "zones") }] : []),
+    ]);
+    keyboard.push([backButton(t),
+      { text: `🏠 ${t.menuBtn}`, callback_data: callbackData("menu") }]);
     const lines = [`<b>${t.zonesTitle}</b>`, escapeHtml(t.zonesHint)];
+    if (query) lines.push(escapeHtml(`${t.searchNote}: ${query}`));
     if (items.length === 0) lines.push(escapeHtml(t.empty));
     else {
       for (const z of slice) {
@@ -1601,9 +1675,10 @@ async function showZones(ctx, chatId, messageId, lang, page) {
         lines.push(`${lead}${t.zoneStatus}: ${escapeHtml(truncate(z.status, 40))} — ${escapeHtml(truncate(z.name, 100))}`);
       }
       lines.push(escapeHtml(t.page(p + 1, totalPages)));
-      if (total > items.length) lines.push(escapeHtml(t.truncatedNote));
+      if (total > allItems.length) lines.push(escapeHtml(t.truncatedNote));
     }
-    let rich = heading(t.zonesTitle, ICONS.zones, 1) + "\n" + quote(t.zonesHint);
+    let rich = heading(t.zonesTitle, ICONS.zones, 1) + "\n" + quote(t.zonesHint) +
+      (query ? "\n" + quote(`🔍 ${t.searchNote}: ${query}`) : "");
     if (items.length === 0) rich += "\n" + quote(`${ICONS.empty} ${t.empty}`);
     else {
       rich += "\n" + richTable(
@@ -1615,7 +1690,7 @@ async function showZones(ctx, chatId, messageId, lang, page) {
         ]),
       );
       rich += "\n" + divider() + "\n" + footer(t.page(p + 1, totalPages));
-      if (total > items.length) rich += "\n" + quote(`${ICONS.error} ${t.truncatedNote}`);
+      if (total > allItems.length) rich += "\n" + quote(`${ICONS.error} ${t.truncatedNote}`);
     }
     const sent = await render(
       ctx, chatId, messageId, lang,
@@ -1906,7 +1981,7 @@ async function clearSearchTerms(ctx) {
   await ctx.store.deleteSettingsLike("search_");
 }
 async function clearPendingEntry(ctx) {
-  await ctx.store.deleteSettings(["token_wait_until", "acct_wait", "token_wait_target", "acct_pending"]);
+  await ctx.store.deleteSettings(["token_wait_until", "acct_wait", "token_wait_target", "token_wait_keep", "acct_pending"]);
 }
 
 /**
@@ -1957,6 +2032,10 @@ async function showTokenPage(ctx, chatId, messageId, lang) {
       },
       { text: "🗑️", callback_data: callbackData("acctdel", account.id) },
     ]);
+    keyboard.push([{
+      text: `✏️ ${t.tokenReplaceBtn}`,
+      callback_data: callbackData("accttoken", account.id),
+    }]);
   }
   if (!accounts.length && !envToken) {
     keyboard.push([{ text: `🔑 ${t.tokenSetBtn}`, callback_data: callbackData("tokenset") }]);
@@ -2166,12 +2245,13 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
   const accountId = acctWait?.step === "token" ? acctWait.id
     : (await ctx.store.getSetting("token_wait_target")) || (await entryAccountId(ctx));
   // Atomic one-time claim: two concurrent token messages, one wins.
+  const keepActive = !acctWait && (await ctx.store.getSetting("token_wait_keep")) === "1";
   const claimKey = acctWait ? "acct_wait" : "token_wait_until";
   const claimRaw = acctWait ? acctRaw : waitRaw;
   const won = claimRaw
     ? await ctx.store.claimSetting(claimKey, claimRaw) : false;
   await ctx.store.deleteSettings(
-    ["token_wait_until", "acct_wait", "token_wait_target"]
+    ["token_wait_until", "acct_wait", "token_wait_target", "token_wait_keep"]
       .filter((k) => k !== claimKey));
   if (!won) {
     await ctx.tg.deleteMessage(chatId, messageId);
@@ -2221,19 +2301,25 @@ async function handleTokenMessage(ctx, chatId, messageId, text, lang) {
   if (existing >= 0) accounts[existing] = entry;
   else accounts.push(entry);
   await saveAccounts(ctx, accounts);
-  await ctx.store.setSetting("cf_active_account", entry.id);
+  const prevActive = await ctx.store.getSetting("cf_active_account");
+  const keepPrev = keepActive && prevActive && accounts.some((a) => a.id === prevActive);
+  if (!keepPrev) await ctx.store.setSetting("cf_active_account", entry.id);
   // Fresh account/token: drop any cached account subdomain for it.
   await ctx.store.deleteSettings(
     ["flow", "sel", "confirm", "sel_guest", "flow_guest", "confirm_guest",
      "gsearch_results", "gsearch_results_guest", "hist_results",
      `acct_subdomain:${entry.id}`]);
-  ctx.cf.token = ctx.env.CF_API_TOKEN || candidate;
-  ctx.cf.accountId = ctx.env.CF_API_TOKEN ? ctx.env.CF_ACCOUNT_ID : entry.id;
-  ctx.tokenResolved = true;
+  if (!keepPrev) {
+    ctx.cf.token = ctx.env.CF_API_TOKEN || candidate;
+    ctx.cf.accountId = ctx.env.CF_API_TOKEN ? ctx.env.CF_ACCOUNT_ID : entry.id;
+    ctx.tokenResolved = true;
+  }
   const envWins = Boolean(String(ctx.env.CF_API_TOKEN ?? "").replace(/\s+/g, ""));
   const okText = (acctWait
     ? (deleted ? t.accountAdded : t.accountAddedDeleteFailed)
-    : (deleted ? t.tokenOk : t.tokenOkDeleteFailed)) +
+    : keepActive
+      ? (deleted ? t.tokenReplaced : `${t.tokenReplaced}\n${t.tokenStrayDeleteFailed}`)
+      : (deleted ? t.tokenOk : t.tokenOkDeleteFailed)) +
     (envWins ? `\n${t.envTokenStillActive}` : "");
   const ok = await sendText(
     ctx, chatId, lang,
@@ -2533,6 +2619,8 @@ async function renderList(ctx, chatId, messageId, lang, key) {
     }
     case "pages": case "queues": case "tunnels": case "access":
       return showExtraList(ctx, chatId, messageId, lang, key);
+    case "zones":
+      return showZones(ctx, chatId, messageId, lang, 0);
     case "dns":
       return showDnsList(ctx, chatId, messageId, lang, 0);
     case "kvkeys":
@@ -2696,6 +2784,7 @@ async function showWorkerDetail(ctx, chatId, messageId, lang, name, knownWorker 
     const keyboard = [
       ...(workerLink ? [[{ text: `🔗 ${t.openWorkerBtn}`, url: workerLink.link }]] : []),
       [{ text: `✏️ ${t.editWorkerBtn}`, callback_data: callbackData("wedit") }],
+      [{ text: `🌐 ${t.cdomBtn}`, callback_data: callbackData("wdomains") }],
       [{ text: `🔀 ${t.toggleSubdomainBtn}`, callback_data: callbackData("wsub") }],
       [{ text: `⬇️ ${t.downloadCodeBtn}`, callback_data: callbackData("wcode") }],
       [{ text: `🗑️ ${t.deleteWorkerBtn}`, callback_data: callbackData("wdel") }],
@@ -2786,7 +2875,7 @@ async function showZoneDetail(ctx, chatId, messageId, lang, zoneId) {
   }
   try {
     const zone = await ctx.cf.getZone(zoneId);
-    await setSel(ctx, { zoneId, zoneName: zone.name, currentFav: { kind: "zone", id: zoneId, name: zone.name } });
+    await setSel(ctx, { zoneId, zoneName: zone.name, zonePaused: zone.paused === true, currentFav: { kind: "zone", id: zoneId, name: zone.name } });
     const [dev, ssl] = await Promise.all([
       ctx.cf.getZoneSetting(zoneId, "development_mode").catch(() => ""),
       ctx.cf.getZoneSetting(zoneId, "ssl").catch(() => ""),
@@ -2800,6 +2889,7 @@ async function showZoneDetail(ctx, chatId, messageId, lang, zoneId) {
       [t.plan, zone.plan || "-"],
       [t.nameServers, zone.nameServers.length ? zone.nameServers : "-"],
       [t.createdOn, zone.createdOn || "-"],
+      [t.zonePausedLabel, zone.paused ? t.zonePausedOn : t.zonePausedOff],
       [t.devModeBtn, dev === "on" ? t.on : t.off],
       [t.sslBtn, ssl || "-"],
     ];
@@ -2812,6 +2902,8 @@ async function showZoneDetail(ctx, chatId, messageId, lang, zoneId) {
         { text: `🔒 ${t.sslBtn}: ${ssl || "-"}`, callback_data: callbackData("zssl") },
       ],
       [{ text: `⚙️ ${t.zoneSettingsBtn}`, callback_data: callbackData("zsettings") }],
+      [{ text: `${zone.paused ? "▶️" : "⏸️"} ${zone.paused ? t.zoneResumeBtn : t.zonePauseBtn}`, callback_data: callbackData("zpause") }],
+      [{ text: `🗑️ ${t.zoneDeleteBtn}`, callback_data: callbackData("zdel") }],
       [await favButton(ctx, t, { kind: "zone", id: zoneId, name: zone.name })],
       [backButton(t, callbackData("zones", 0))],
     ];
@@ -2849,6 +2941,38 @@ async function zoneAction(ctx, chatId, messageId, lang, action, parsed) {
       const sent = await render(ctx, chatId, messageId, lang,
         titledScreen(t.purgeBtn, t.purgeDone, "🧹"),
         [[backButton(t, callbackData("zone", zoneId))]]);
+      return sent;
+    }
+    if (action === "zpause") {
+      await armConfirm(ctx, "zpauseok");
+      const paused = sel.zonePaused === true;
+      const sent = await render(ctx, chatId, messageId, lang,
+        titledScreen(`${t.zoneSingular}: ${sel.zoneName ?? ""}`,
+          paused ? t.zoneResumeAsk : t.zonePauseAsk, paused ? "▶️" : "⏸️"),
+        [
+          [{ text: paused ? t.zoneResumeYes : t.zonePauseYes, callback_data: callbackData("zpauseok") }],
+          [backButton(t, callbackData("zone", zoneId))],
+        ]);
+      await safeAudit(ctx, "zone_pause_wait", auditResult(ctx, sent));
+      return sent;
+    }
+    if (action === "zpauseok") {
+      if (!(await confirmGate(ctx, chatId, messageId, lang, "zpauseok"))) return;
+      await ctx.cf.setZonePaused(zoneId, sel.zonePaused !== true);
+      await safeAudit(ctx, sel.zonePaused ? "zone_resume" : "zone_pause", "ok");
+      return showZoneDetail(ctx, chatId, messageId, lang, zoneId);
+    }
+    if (action === "zdel") {
+      // Two-step: this button, then typing the exact domain name.
+      // The flow is account-bound by setFlow and expires in 2 minutes.
+      await setFlow(ctx, {
+        kind: "input", purpose: "zone_delete", step: "typed",
+        data: { zoneId, name: sel.zoneName ?? "" },
+        until: ctx.now() + CONFIRM_MS,
+      });
+      const sent = await askScreen(ctx, chatId, messageId, lang,
+        `${t.zoneDeleteBtn}: ${sel.zoneName ?? ""}`, "🗑️", t.zoneDeleteAsk);
+      await safeAudit(ctx, "zone_delete_wait", auditResult(ctx, sent));
       return sent;
     }
     if (action === "zdev") {
@@ -3570,7 +3694,7 @@ const EXTRA = {
       [t.typeLabel, i.type || "-"]] },
 };
 const EXTRA_INDEX = { pageidx: "pages", queueidx: "queues", tunidx: "tunnels", accidx: "access" };
-const CREATE_ACTION = { queues: "qnew", tunnels: "tunnew", access: "accnew" };
+const CREATE_ACTION = { pages: "pagenew", queues: "qnew", tunnels: "tunnew", access: "accnew" };
 
 async function showMore(ctx, chatId, messageId, lang) {
   const t = strings(lang);
@@ -3622,7 +3746,8 @@ async function showExtraDetail(ctx, chatId, messageId, lang, kind, index) {
     const keyboard = [
       ...(itemLink ? [[{ text: `🔗 ${conf.openBtn(t)}`, url: itemLink.link }]] : []),
       ...(kind === "pages"
-        ? [[{ text: `🚀 ${t.deploymentsBtn}`, callback_data: callbackData("pagedeps") }]]
+        ? [[{ text: `🚀 ${t.deploymentsBtn}`, callback_data: callbackData("pagedeps") }],
+           [{ text: `🌐 ${t.cdomBtn}`, callback_data: callbackData("pdomains") }]]
         : []),
       [{ text: `🗑️ ${t.deleteBtn}`, callback_data: callbackData("xdel") }],
       [await favButton(ctx, t, { kind, id: item.id, name: item.name || item.id })],
@@ -3755,7 +3880,7 @@ async function showRule(ctx, chatId, messageId, lang, index) {
     const detail = await ctx.cf.getZoneRuleset(sel.zoneId, sel.rulesetId);
     const rule = detail.rules[index];
     if (!rule) throw new CloudflareError("not_found");
-    await setSel(ctx, { ruleId: rule.id, ruleEnabled: rule.enabled });
+    await setSel(ctx, { ruleId: rule.id, ruleEnabled: rule.enabled, ruleName: rule.description || rule.action });
     const rows = [
       [t.actionLabel, rule.action],
       [t.statusLabel, rule.enabled ? t.on : t.off],
@@ -3764,6 +3889,7 @@ async function showRule(ctx, chatId, messageId, lang, index) {
     const keyboard = [
       [{ text: `✏️ ${t.fwEditBtn}`, callback_data: callbackData("fwedit") }],
       [{ text: `🔀 ${t.toggleBtn}`, callback_data: callbackData("fwtoggle") }],
+      [{ text: `🗑️ ${t.fwDeleteBtn}`, callback_data: callbackData("fwdel") }],
       [backButton(t, callbackData("fw"))],
     ];
     const sent = await render(ctx, chatId, messageId, lang,
@@ -3771,6 +3897,181 @@ async function showRule(ctx, chatId, messageId, lang, index) {
     await safeAudit(ctx, "firewall_rule", auditResult(ctx, sent));
   } catch (err) {
     await showError(ctx, chatId, messageId, lang, "firewall_rule", err);
+  }
+}
+
+/** Two-step firewall-rule delete: confirm button, bound to target+account. */
+async function firewallDelete(ctx, chatId, messageId, lang, action) {
+  const t = strings(lang);
+  await ensureCfToken(ctx);
+  const sel = await getSel(ctx);
+  if (!sel.zoneId || !sel.rulesetId || !sel.ruleId) {
+    return showError(ctx, chatId, messageId, lang, "firewall_delete", new CloudflareError("not_found"));
+  }
+  if (action === "fwdel") {
+    await armConfirm(ctx, "fwdelok");
+    const sent = await render(ctx, chatId, messageId, lang,
+      titledScreen(`${t.firewall}: ${truncate(sel.ruleName ?? "", 60)}`, t.fwDeleteAsk, "🗑️"),
+      [
+        [{ text: `🗑️ ${t.deleteYes}`, callback_data: callbackData("fwdelok") }],
+        [backButton(t, callbackData("fw"))],
+      ]);
+    await safeAudit(ctx, "firewall_delete_wait", auditResult(ctx, sent));
+    return sent;
+  }
+  if (!(await confirmGate(ctx, chatId, messageId, lang, "fwdelok"))) return;
+  try {
+    await ctx.cf.deleteZoneRule(sel.zoneId, sel.rulesetId, sel.ruleId);
+    await safeAudit(ctx, "firewall_delete", "ok");
+    return showFirewall(ctx, chatId, messageId, lang);
+  } catch (err) {
+    await showWriteError(ctx, chatId, messageId, lang, "firewall_delete", err, callbackData("fw"));
+  }
+}
+
+// ------------------------------------------------------- custom domains
+// Worker custom domains (PUT /workers/domains) and Pages custom
+// domains (POST .../domains). Add flow: pick a zone from the list,
+// then send only the subdomain (@ = apex). Delete is two-step and
+// bound to target+account like every other delete.
+
+async function customDomainItems(ctx, kind, target) {
+  if (kind === "pages") {
+    const domains = await ctx.cf.listPagesDomains(target);
+    return domains.map((d) => ({ id: d.name, hostname: d.name, status: d.status }));
+  }
+  const domains = await ctx.cf.listWorkerDomains();
+  return domains.filter((d) => d.service === target)
+    .map((d) => ({ id: d.id, hostname: d.hostname, status: "" }));
+}
+
+function customDomainTarget(sel, kind) {
+  return kind === "pages"
+    ? (sel.extraKind === "pages" ? sel.extraName || sel.extraId : "")
+    : sel.worker;
+}
+
+async function showCustomDomains(ctx, chatId, messageId, lang, kind) {
+  const t = strings(lang);
+  await ensureCfToken(ctx);
+  const sel = await getSel(ctx);
+  const target = customDomainTarget(sel, kind);
+  if (!target) return showError(ctx, chatId, messageId, lang, "cdom_list", new CloudflareError("not_found"));
+  const isSelf = kind === "worker" && target === selfWorkerName(ctx);
+  try {
+    const items = (await customDomainItems(ctx, kind, target)).slice(0, 50);
+    await setSel(ctx, { cdomKind: kind, cdomTarget: target });
+    const keyboard = items.map((d, i) => [
+      { text: `🌐 ${truncate(d.hostname, 34)}`, callback_data: callbackData(kind === "pages" ? "pdomdel" : "wdomdel", i) },
+    ]);
+    if (!isSelf) {
+      keyboard.push([{ text: t.cdomAddBtn, callback_data: callbackData(kind === "pages" ? "pdomadd" : "wdomadd") }]);
+    }
+    keyboard.push([backButton(t, kind === "pages" ? callbackData("pages") : callbackData("workers", 0))]);
+    const rows = items.length
+      ? items.map((d, i) => [`${i + 1}.`, d.status ? `${d.hostname} (${d.status})` : d.hostname])
+      : [[t.cdomBtn, "-"]];
+    const sent = await render(ctx, chatId, messageId, lang,
+      detailScreen(t, lang, `${t.cdomBtn}: ${target}`, "🌐", rows,
+        isSelf ? t.selfProtect : t.cdomHint),
+      keyboard);
+    await safeAudit(ctx, "cdom_list", auditResult(ctx, sent));
+  } catch (err) {
+    await showError(ctx, chatId, messageId, lang, "cdom_list", err);
+  }
+}
+
+async function pickCustomDomainZone(ctx, chatId, messageId, lang, kind) {
+  const t = strings(lang);
+  await ensureCfToken(ctx);
+  const sel = await getSel(ctx);
+  const target = customDomainTarget(sel, kind);
+  if (!target || (kind === "worker" && target === selfWorkerName(ctx))) {
+    return showError(ctx, chatId, messageId, lang, "cdom_add", new CloudflareError("not_found"));
+  }
+  try {
+    const { items } = await ctx.cf.listZones();
+    const zones = items.filter((z) => isZoneId(z.id)).slice(0, 50);
+    if (!zones.length) {
+      const sent = await render(ctx, chatId, messageId, lang,
+        titledScreen(t.cdomBtn, t.cdomNoZone, "🌐"),
+        [[backButton(t, callbackData(kind === "pages" ? "pdomains" : "wdomains"))]]);
+      await safeAudit(ctx, "cdom_add", auditResult(ctx, sent));
+      return sent;
+    }
+    const keyboard = zones.map((z, i) => [
+      { text: `${ICONS.zones} ${truncate(z.name, 34)}`,
+        callback_data: callbackData(kind === "pages" ? "pdomzone" : "wdomzone", i) },
+    ]);
+    keyboard.push([backButton(t, callbackData(kind === "pages" ? "pdomains" : "wdomains"))]);
+    const sent = await render(ctx, chatId, messageId, lang,
+      titledScreen(t.cdomAddBtn, t.cdomPickZone, "🌐"), keyboard);
+    await safeAudit(ctx, "cdom_pick_zone", auditResult(ctx, sent));
+  } catch (err) {
+    await showError(ctx, chatId, messageId, lang, "cdom_add", err);
+  }
+}
+
+async function startCustomDomainFlow(ctx, chatId, messageId, lang, kind, index) {
+  const t = strings(lang);
+  await ensureCfToken(ctx);
+  const sel = await getSel(ctx);
+  const target = customDomainTarget(sel, kind);
+  if (!target || (kind === "worker" && target === selfWorkerName(ctx))) {
+    return showError(ctx, chatId, messageId, lang, "cdom_add", new CloudflareError("not_found"));
+  }
+  try {
+    const { items } = await ctx.cf.listZones();
+    const zone = items.filter((z) => isZoneId(z.id))[index];
+    if (!zone) throw new CloudflareError("not_found");
+    await inputFlow(ctx, "cdom_add", "sub",
+      { kind, target, zoneId: zone.id.toLowerCase(), zoneName: zone.name.toLowerCase() });
+    const sent = await askScreen(ctx, chatId, messageId, lang,
+      t.cdomAddBtn, "🌐", t.cdomAskSub(zone.name.toLowerCase()));
+    await safeAudit(ctx, "cdom_add_wait", auditResult(ctx, sent));
+  } catch (err) {
+    await showError(ctx, chatId, messageId, lang, "cdom_add", err);
+  }
+}
+
+async function customDomainDelete(ctx, chatId, messageId, lang, kind, index) {
+  const t = strings(lang);
+  await ensureCfToken(ctx);
+  const sel = await getSel(ctx);
+  const target = customDomainTarget(sel, kind);
+  if (!target || (kind === "worker" && target === selfWorkerName(ctx))) {
+    return showError(ctx, chatId, messageId, lang, "cdom_delete", new CloudflareError("not_found"));
+  }
+  try {
+    const items = (await customDomainItems(ctx, kind, target)).slice(0, 50);
+    const item = items[index];
+    if (!item) throw new CloudflareError("not_found");
+    await setSel(ctx, { cdomKind: kind, cdomTarget: target, cdomId: item.id, cdomHost: item.hostname });
+    await armConfirm(ctx, kind === "pages" ? "pdomdelok" : "wdomdelok");
+    const sent = await render(ctx, chatId, messageId, lang,
+      titledScreen(`${t.cdomBtn}: ${item.hostname}`, t.cdomDeleteAsk, "🗑️"),
+      [
+        [{ text: `🗑️ ${t.deleteYes}`, callback_data: callbackData(kind === "pages" ? "pdomdelok" : "wdomdelok") }],
+        [backButton(t, callbackData(kind === "pages" ? "pdomains" : "wdomains"))],
+      ]);
+    await safeAudit(ctx, "cdom_delete_wait", auditResult(ctx, sent));
+  } catch (err) {
+    await showError(ctx, chatId, messageId, lang, "cdom_delete", err);
+  }
+}
+
+async function customDomainDeleteOk(ctx, chatId, messageId, lang, kind) {
+  await ensureCfToken(ctx);
+  const sel = await getSel(ctx);
+  if (!(await confirmGate(ctx, chatId, messageId, lang, kind === "pages" ? "pdomdelok" : "wdomdelok"))) return;
+  try {
+    if (kind === "pages") await ctx.cf.deletePagesDomain(sel.cdomTarget, sel.cdomId);
+    else await ctx.cf.deleteWorkerDomain(sel.cdomId);
+    await safeAudit(ctx, "cdom_delete", "ok");
+    return showCustomDomains(ctx, chatId, messageId, lang, kind);
+  } catch (err) {
+    await showWriteError(ctx, chatId, messageId, lang, "cdom_delete", err,
+      callbackData(kind === "pages" ? "pdomains" : "wdomains"));
   }
 }
 
@@ -4182,17 +4483,19 @@ async function flowConfirm(ctx, chatId, messageId, lang, nonce = "") {
 
 function validCreateName(kind, name) {
   if (!name || name.length > 64 || /[\r\n]/.test(name)) return false;
+  if (kind === "pages") return /^[a-z0-9][a-z0-9-]{0,57}$/.test(name);
   if (kind === "r2" || kind === "queue") return /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(name);
   return true;
 }
 
 async function startCreateFlow(ctx, chatId, messageId, lang, action) {
   const t = strings(lang);
-  const kind = { d1new: "d1", kvnew: "kv", r2new: "r2", qnew: "queue", tunnew: "tunnel", accnew: "access" }[action];
-  const title = { d1: t.d1, kv: t.kv, r2: t.r2, queue: t.queues, tunnel: t.tunnels, access: t.access }[kind];
+  const kind = { pagenew: "pages", d1new: "d1", kvnew: "kv", r2new: "r2", qnew: "queue", tunnew: "tunnel", accnew: "access" }[action];
+  const title = { pages: t.pages, d1: t.d1, kv: t.kv, r2: t.r2, queue: t.queues, tunnel: t.tunnels, access: t.access }[kind];
   await inputFlow(ctx, "create", "name", { kind });
   const sent = await askScreen(ctx, chatId, messageId, lang, title, "➕",
-    kind === "access" ? `${t.accessNote}\n${t.askName}` : t.askName);
+    kind === "access" ? `${t.accessNote}\n${t.askName}`
+      : kind === "pages" ? t.pagesCreateAskName : t.askName);
   await safeAudit(ctx, `${kind}_create_wait`, auditResult(ctx, sent));
   return sent;
 }
@@ -4422,7 +4725,13 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
       case "create": {
         if (flow.step === "name") {
           if (!validCreateName(d.kind, trimmed)) {
-            return fail(t.createBtn, ICONS.error, t.badInput, `${d.kind}_create`);
+            return fail(t.createBtn, ICONS.error,
+              d.kind === "pages" ? t.pagesBadName : t.badInput, `${d.kind}_create`,
+              d.kind === "pages" ? callbackData("pages") : callbackData("menu"));
+          }
+          if (d.kind === "pages") {
+            return advance("branch", { ...d, name: trimmed }, t.pages, "📄",
+              t.pagesCreateAskBranch);
           }
           if (d.kind === "access") {
             return advance("domain", { ...d, name: trimmed }, t.access, "🛡️", t.askAccessDomain);
@@ -4435,6 +4744,28 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
           await safeAudit(ctx, `${d.kind}_create`, "ok");
           await sendText(ctx, chatId, lang, titledScreen(t.createBtn, t.createdDone, "➕"),
             [[backButton(t)]]);
+          return true;
+        }
+        if (d.kind === "pages") {
+          if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]{0,99}$/.test(trimmed) || trimmed.includes("..")) {
+            return fail(t.pages, ICONS.error, t.pagesBadBranch, "pages_create", callbackData("pages"));
+          }
+          try {
+            const project = await ctx.cf.createPagesProject(d.name, trimmed);
+            await safeAudit(ctx, "pages_create", "ok");
+            await sendText(ctx, chatId, lang,
+              titledScreen(t.pages, `${t.pagesCreated}\n${project.subdomain ? `\u200Fhttps://${project.subdomain}` : ""}`, "📄"),
+              [[backButton(t, callbackData("pages"))]]);
+          } catch (err) {
+            if (err?.kind === "permission") {
+              await showWriteError(ctx, chatId, null, lang, "pages_create", err, callbackData("pages"));
+            } else {
+              const ok = await sendText(ctx, chatId, lang,
+                titledScreen(t.pages, t.pagesCreateFailed, ICONS.error),
+                [[backButton(t, callbackData("pages"))]]);
+              await safeAudit(ctx, "pages_create", ok ? `fail:${err?.kind ?? "generic"}` : "fail:send_failed");
+            }
+          }
           return true;
         }
         if (!validDnsName(trimmed)) {
@@ -4496,6 +4827,57 @@ async function handleInputFlow(ctx, chatId, messageId, text, lang, message, flow
             ok ? `fail:${codes[0] ?? err?.kind ?? "generic"}` : "fail:send_failed");
           return true;
         }
+      }
+      case "zone_delete": {
+        if (trimmed.toLowerCase() !== String(d.name).toLowerCase()) {
+          const ok = await sendText(ctx, chatId, lang,
+            titledScreen(t.zoneDeleteBtn, t.confirmMismatch, ICONS.error),
+            [[backButton(t, callbackData("zones", 0))]]);
+          await safeAudit(ctx, "zone_delete", "fail:mismatch");
+          return true;
+        }
+        try {
+          await ctx.cf.deleteZone(d.zoneId);
+        } catch (err) {
+          await showWriteError(ctx, chatId, null, lang, "zone_delete", err, callbackData("zones", 0));
+          return true;
+        }
+        await safeAudit(ctx, "zone_delete", "ok");
+        await sendText(ctx, chatId, lang,
+          titledScreen(t.zoneDeleteBtn, t.zoneDeleted, "🗑️"),
+          [[backButton(t, callbackData("zones", 0))]]);
+        return true;
+      }
+      case "cdom_add": {
+        const sub = trimmed.toLowerCase();
+        const validSub = sub === "@" ||
+          (/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(sub) &&
+            sub.length <= 63);
+        if (!validSub) {
+          return fail(t.cdomBtn, ICONS.error, t.cdomBadSub, "cdom_add",
+            callbackData(d.kind === "pages" ? "pdomains" : "wdomains"));
+        }
+        const hostname = sub === "@" ? d.zoneName : `${sub}.${d.zoneName}`;
+        try {
+          if (d.kind === "pages") await ctx.cf.addPagesDomain(d.target, hostname);
+          else await ctx.cf.attachWorkerDomain(hostname, d.target, d.zoneId);
+        } catch (err) {
+          if (err?.kind === "permission") {
+            await showWriteError(ctx, chatId, null, lang, "cdom_add", err,
+              callbackData(d.kind === "pages" ? "pdomains" : "wdomains"));
+          } else {
+            const ok = await sendText(ctx, chatId, lang,
+              titledScreen(t.cdomBtn, t.cdomAddFailed, ICONS.error),
+              [[backButton(t, callbackData(d.kind === "pages" ? "pdomains" : "wdomains"))]]);
+            await safeAudit(ctx, "cdom_add", ok ? `fail:${err?.kind ?? "generic"}` : "fail:send_failed");
+          }
+          return true;
+        }
+        await safeAudit(ctx, "cdom_add", "ok");
+        await sendText(ctx, chatId, lang,
+          titledScreen(t.cdomBtn, `${t.cdomAdded}\n\u200Fhttps://${hostname}`, "🌐"),
+          [[backButton(t, callbackData(d.kind === "pages" ? "pdomains" : "wdomains"))]]);
+        return true;
       }
       case "cont_delete": {
         if (trimmed !== d.name) {

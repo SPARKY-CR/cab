@@ -15,6 +15,15 @@ The format follows Keep a Changelog and the project uses semantic versioning.
   token template button). The token template now requests Zone
   Edit instead of Zone Read (zone creation permission), in the bot
   and the install wizard.
+- Pages project creation (name + production branch), zone
+  pause/resume and zone deletion (typed-name confirmation with a
+  clear warning), firewall-rule deletion, worker and Pages custom
+  domains (list, add by picking a zone then a subdomain, detach
+  with confirmation), and search in the zones list.
+- A clear "Replace token" button under every account on the
+  accounts page: opens the fresh-token entry for that exact
+  account (template locked to it), tests and swaps the token,
+  and never changes which account is active.
 
 ## [1.0.0] - 2026-12-20
 

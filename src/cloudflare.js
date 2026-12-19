@@ -50,6 +50,8 @@ const WHITELIST = [
   ["GET", /^\/zones$/],
   ["POST", /^\/zones$/],
   ["GET", new RegExp(`^/zones/${HEX}$`)],
+  ["PATCH", new RegExp(`^/zones/${HEX}$`)],
+  ["DELETE", new RegExp(`^/zones/${HEX}$`)],
   ["GET", new RegExp(`^/zones/${HEX}/dns_records$`)],
   ["POST", new RegExp(`^/zones/${HEX}/dns_records$`)],
   ["GET", new RegExp(`^/zones/${HEX}/dns_records/${HEX}$`)],
@@ -70,6 +72,13 @@ const WHITELIST = [
   ["GET", new RegExp(`^/accounts/${HEX}/r2/buckets/${ID}/objects$`)],
   ["DELETE", new RegExp(`^/accounts/${HEX}/r2/buckets/${ID}/objects/${ID}$`)],
   ["GET", new RegExp(`^/accounts/${HEX}/pages/projects$`)],
+  ["POST", new RegExp(`^/accounts/${HEX}/pages/projects$`)],
+  ["GET", new RegExp(`^/accounts/${HEX}/pages/projects/${ID}/domains$`)],
+  ["POST", new RegExp(`^/accounts/${HEX}/pages/projects/${ID}/domains$`)],
+  ["DELETE", new RegExp(`^/accounts/${HEX}/pages/projects/${ID}/domains/${ID}$`)],
+  ["GET", new RegExp(`^/accounts/${HEX}/workers/domains$`)],
+  ["PUT", new RegExp(`^/accounts/${HEX}/workers/domains$`)],
+  ["DELETE", new RegExp(`^/accounts/${HEX}/workers/domains/${ID}$`)],
   ["GET", new RegExp(`^/accounts/${HEX}/pages/projects/${ID}$`)],
   ["DELETE", new RegExp(`^/accounts/${HEX}/pages/projects/${ID}$`)],
   ["GET", new RegExp(`^/accounts/${HEX}/pages/projects/${ID}/deployments$`)],
@@ -85,6 +94,7 @@ const WHITELIST = [
   ["GET", new RegExp(`^/zones/${HEX}/rulesets$`)],
   ["GET", new RegExp(`^/zones/${HEX}/rulesets/${HEX}$`)],
   ["PATCH", new RegExp(`^/zones/${HEX}/rulesets/${HEX}/rules/${HEX}$`)],
+  ["DELETE", new RegExp(`^/zones/${HEX}/rulesets/${HEX}/rules/${HEX}$`)],
   ["GET", new RegExp(`^/zones/${HEX}/pagerules$`)],
   ["PATCH", new RegExp(`^/zones/${HEX}/pagerules/${HEX}$`)],
   ["DELETE", new RegExp(`^/zones/${HEX}/pagerules/${HEX}$`)],
@@ -433,7 +443,20 @@ export class CloudflareClient {
       plan: String(z.plan?.name ?? ""),
       nameServers: asArray(z.name_servers).map(String),
       createdOn: String(z.created_on ?? ""),
+      paused: z.paused === true,
     };
+  }
+
+  /** Pause/unpause a zone (PATCH {paused}); reversible. */
+  async setZonePaused(zoneId, paused) {
+    await this.request("PATCH", `/zones/${enc(zoneId)}`, {
+      body: { paused: paused === true },
+    });
+  }
+
+  /** Delete a zone and all its DNS/settings. Irreversible. */
+  async deleteZone(zoneId) {
+    await this.request("DELETE", `/zones/${enc(zoneId)}`);
   }
 
   async getZoneSetting(zoneId, setting) {
@@ -641,6 +664,42 @@ export class CloudflareClient {
       subdomain: String(p.subdomain ?? ""), createdOn: String(p.created_on ?? ""),
     })), total: asArray(body.result).length };
   }
+  async createPagesProject(name, productionBranch) {
+    const body = await this.request("POST", this.acct("/pages/projects"), {
+      body: { name, production_branch: productionBranch },
+    });
+    const p = body.result ?? {};
+    return { name: String(p.name ?? name), subdomain: String(p.subdomain ?? "") };
+  }
+  async listPagesDomains(project) {
+    const body = await this.request("GET", this.acct(`/pages/projects/${enc(project)}/domains`));
+    return asArray(body.result).filter((d) => d && typeof d === "object").map((d) => ({
+      name: String(d.name ?? ""), status: String(d.status ?? ""),
+    }));
+  }
+  async addPagesDomain(project, domain) {
+    await this.request("POST", this.acct(`/pages/projects/${enc(project)}/domains`),
+      { body: { name: domain } });
+  }
+  async deletePagesDomain(project, domain) {
+    await this.request("DELETE",
+      this.acct(`/pages/projects/${enc(project)}/domains/${enc(domain)}`));
+  }
+  async listWorkerDomains() {
+    const body = await this.request("GET", this.acct("/workers/domains"));
+    return asArray(body.result).filter((d) => d && typeof d === "object").map((d) => ({
+      id: String(d.id ?? ""), hostname: String(d.hostname ?? ""),
+      service: String(d.service ?? ""), zoneName: String(d.zone_name ?? ""),
+    }));
+  }
+  async attachWorkerDomain(hostname, service, zoneId) {
+    await this.request("PUT", this.acct("/workers/domains"), {
+      body: { hostname, service, zone_id: zoneId, environment: "production" },
+    });
+  }
+  async deleteWorkerDomain(domainId) {
+    await this.request("DELETE", this.acct(`/workers/domains/${enc(domainId)}`));
+  }
   async deletePagesProject(name) {
     await this.request("DELETE", this.acct(`/pages/projects/${enc(name)}`));
   }
@@ -735,6 +794,10 @@ export class CloudflareClient {
     await this.request("PATCH",
       `/zones/${enc(zoneId)}/rulesets/${enc(rulesetId)}/rules/${enc(ruleId)}`,
       { body: rule });
+  }
+  async deleteZoneRule(zoneId, rulesetId, ruleId) {
+    await this.request("DELETE",
+      `/zones/${enc(zoneId)}/rulesets/${enc(rulesetId)}/rules/${enc(ruleId)}`);
   }
   async setRuleEnabled(zoneId, rulesetId, ruleId, enabled) {
     await this.request("PATCH", `/zones/${enc(zoneId)}/rulesets/${enc(rulesetId)}/rules/${enc(ruleId)}`,

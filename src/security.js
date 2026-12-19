@@ -92,6 +92,7 @@ export function parseCallback(data) {
       return p === null ? null : { action, zoneId: arg1.toLowerCase(), page: p };
     }
     case "acctpick":
+    case "accttoken":
     case "acctsel":
     case "acctdel":
     case "acctdelok": {
@@ -101,7 +102,7 @@ export function parseCallback(data) {
     case "search":
     case "searchclear":
     case "list": {
-      const keys = ["workers", "d1", "kv", "r2", "pages", "queues", "tunnels", "access", "dns", "kvkeys", "r2objs", "pagedeps"];
+      const keys = ["workers", "d1", "kv", "r2", "pages", "queues", "tunnels", "access", "dns", "kvkeys", "r2objs", "pagedeps", "zones"];
       if (parts.length !== 3 || !keys.includes(arg1)) return null;
       return { action, key: arg1 };
     }
@@ -127,6 +128,10 @@ export function parseCallback(data) {
     case "wvari":
     case "wseci":
     case "wroutei":
+    case "wdomdel":
+    case "pdomdel":
+    case "wdomzone":
+    case "pdomzone":
     case "depidx": {
       if (parts.length !== 3 || !/^(0|[1-9][0-9]?)$/.test(arg1 ?? "")) return null;
       return { action, index: Number(arg1) };
@@ -143,6 +148,18 @@ export function parseCallback(data) {
     case "znew":
     case "zpurge":
     case "zpurgeok":
+    case "zpause":
+    case "zpauseok":
+    case "zdel":
+    case "fwdel":
+    case "fwdelok":
+    case "pagenew":
+    case "wdomains":
+    case "wdomadd":
+    case "wdomdelok":
+    case "pdomains":
+    case "pdomadd":
+    case "pdomdelok":
     case "zdev":
     case "zssl":
     case "radd":
