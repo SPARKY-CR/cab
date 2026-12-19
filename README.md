@@ -74,9 +74,10 @@ Key, no token-management or billing permissions).
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/SPARKY-CR/cab)
 
-Prefer a guided walkthrough? Open the offline install wizard in
-[`wizard/index.html`](wizard/index.html) (Persian/English, dark mode;
-it never asks for a token and makes no network requests).
+Prefer a guided walkthrough? Open the [online install wizard](https://sparky-cr.github.io/cab/)
+(Persian/English, dark mode; it never asks for a token and makes no
+network requests). The same file is in [`wizard/index.html`](wizard/index.html)
+for offline use.
 
 The button provisions the Worker, the D1 database and the hourly cron
 from `wrangler.toml`, and asks for the secrets. Keep the Worker name `cab` (or set `CAB_WORKER_NAME` to the
