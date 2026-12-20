@@ -1459,6 +1459,36 @@ function titledScreen(title, hint, icon = "") {
   return screen(rich, `<b>${icon} ${escapeHtml(clean)}</b>\n${escapeHtml(hint)}`);
 }
 
+/**
+ * Automatic notifications (daily report, usage/health/DNS/update
+ * alerts) share one rich layout: heading, short intro, a real table
+ * with a header and one row per value, an optional list section and
+ * a footer. Plain fallback keeps the same label: value lines.
+ */
+function notifyScreen(t, { title, icon, intro, rows, listTitle, listItems, footerText }) {
+  const parts = [heading(title, icon, 1)];
+  if (intro) parts.push(quote(intro));
+  parts.push(richTable([t.notifySection, t.notifyValue],
+    rows.map(([label, value]) => [leadCell(t, label), leadCell(t, value)])));
+  if (listTitle) {
+    parts.push(heading(listTitle, "", 3));
+    parts.push(listItems?.length
+      ? `<ul>\n${listItems.map((item) => `<li>${leadCell(t, item)}</li>`).join("\n")}\n</ul>`
+      : paras(t.dailyNoRecent));
+  }
+  if (footerText) parts.push(divider(), footer(footerText));
+  const plainLines = rows.map(([label, value]) => `${label}: ${value}`);
+  if (listTitle) {
+    plainLines.push("", listTitle,
+      ...(listItems?.length ? listItems.map((item) => `• ${item}`) : [t.dailyNoRecent]));
+  }
+  const plain = `<b>${icon} ${escapeHtml(title)}</b>` +
+    (intro ? `\n${escapeHtml(intro)}` : "") +
+    `\n${escapeHtml(plainLines.join("\n"))}` +
+    (footerText ? `\n${escapeHtml(footerText)}` : "");
+  return screen(parts.join("\n"), plain);
+}
+
 function helpScreen(t) {
   const lines = t.helpBody.split("\n");
   const rich =
@@ -5893,7 +5923,14 @@ async function dnsWatchCron(ctx, chatId, lang) {
     const prev = snap[zone.id];
     if (prev !== undefined && prev !== hash) {
       const sent = await sendText(ctx, chatId, lang,
-        titledScreen(t.dnsWatchTitle, t.dnsWatchBody(zone.name), "🧭"),
+        notifyScreen(t, {
+          title: t.dnsWatchTitle, icon: "🧭", intro: t.dnsWatchIntro,
+          rows: [
+            [t.dnsWatchZone, zone.name],
+            [t.dnsWatchNext, t.dnsWatchNextBody],
+          ],
+          footerText: t.dnsWatchFooter,
+        }),
         [[backButton(t)]]);
       await safeAudit(ctx, "dns_watch", sent ? "changed" : "send_failed");
       if (!sent) continue; // keep old baseline: retry next hour
@@ -6786,8 +6823,15 @@ export async function handleScheduled(env, deps = {}) {
           const key = `usage_alert:${ctx.cf.accountId}:${day}:${crossed}`;
           if (await ctx.store.insertSettingIfAbsent(key, "1")) {
             const sent = await sendText(ctx, chatId, lang,
-              titledScreen(t.usageAlertTitle,
-                t.usageAlertBody(pct, requests, FREE_WORKER_REQUESTS_PER_DAY), "📈"),
+              notifyScreen(t, {
+                title: t.usageAlertTitle, icon: "📈", intro: t.usageIntro,
+                rows: [
+                  [t.usagePct, lang === "fa" ? `${pct}٪` : `${pct}%`],
+                  [t.usageReq, requests],
+                  [t.usageCap, FREE_WORKER_REQUESTS_PER_DAY],
+                ],
+                footerText: t.usageFooter,
+              }),
               [[backButton(t)]]);
             if (!sent) await ctx.store.deleteSetting(key);
             await safeAudit(ctx, "usage_alert", sent ? `sent:${crossed}` : "send_failed");
@@ -6833,8 +6877,17 @@ export async function handleScheduled(env, deps = {}) {
           const nowState = up ? "up" : "down";
           if (prev && prev !== nowState) {
             const sent = await sendText(ctx, chatId, lang,
-              titledScreen(up ? t.healthUpTitle : t.healthDownTitle,
-                t.healthBody(w.id, url), up ? "✅" : "🚨"),
+              notifyScreen(t, {
+                title: up ? t.healthUpTitle : t.healthDownTitle,
+                icon: up ? "✅" : "🚨",
+                intro: up ? t.healthIntroUp : t.healthIntroDown,
+                rows: [
+                  [t.healthWorker, w.id],
+                  [t.healthState, up ? t.healthUpState : t.healthDownState],
+                  [t.healthLink, url],
+                ],
+                footerText: t.healthFooter,
+              }),
               [[backButton(t)]]);
             await safeAudit(ctx, "health_alert",
               sent ? (up ? "up" : "down") : "send_failed");
@@ -6862,13 +6915,22 @@ export async function handleScheduled(env, deps = {}) {
         ctx.cf.listZones(),
         ctx.store.auditSince(now() / 1000 - 24 * 60 * 60),
       ]);
-      const changes = audit.status === "fulfilled"
-        ? audit.value.filter((r) => r.result === "ok").length : 0;
+      const okRows = audit.status === "fulfilled"
+        ? audit.value.filter((r) => r.result === "ok") : [];
+      const labels = HISTORY_LABELS[lang] ?? HISTORY_LABELS.fa;
+      const recent = okRows.slice(0, 5).map((r) =>
+        `${labels[r.action] ?? r.action} — ${formatDate(new Date(r.created_at * 1000).toISOString(), lang)}`);
       const sentDaily = await sendText(ctx, chatId, lang,
-        titledScreen(t.dailyTitle, t.dailyBody(
-          workers.status === "fulfilled" ? workers.value.length : t.unavailable,
-          zones.status === "fulfilled" ? zones.value.total : t.unavailable,
-          changes), "🗞️"),
+        notifyScreen(t, {
+          title: t.dailyTitle, icon: "🗞️", intro: t.dailyIntro,
+          rows: [
+            [t.dailyWorkers, workers.status === "fulfilled" ? workers.value.length : t.unavailable],
+            [t.dailyZones, zones.status === "fulfilled" ? zones.value.total : t.unavailable],
+            [t.dailyChanges, okRows.length],
+          ],
+          listTitle: t.dailyRecent, listItems: recent,
+          footerText: t.dailyFooter,
+        }),
         [[backButton(t)]]);
       if (!sentDaily) await ctx.store.deleteSetting(`daily_sent:${date}`);
       await safeAudit(ctx, "daily_report", sentDaily ? "sent" : "send_failed");
@@ -6922,7 +6984,14 @@ export async function handleScheduled(env, deps = {}) {
           [backButton(t)],
         ];
         const sentUpdate = await sendText(ctx, chatId, lang,
-          titledScreen(t.updateTitle, `${t.updateNew(result.version)}\n${t.updateHonest}`, "⬆️"),
+          notifyScreen(t, {
+            title: t.updateTitle, icon: "⬆️", intro: t.updateIntro,
+            rows: [
+              [t.updateCurrentVersion, CAB_VERSION],
+              [t.updateNewVersion, result.version],
+            ],
+            listTitle: null, footerText: `${t.updateHonest} ${t.updateFooter}`,
+          }),
           keyboard);
         if (!sentUpdate) {
           await ctx.store.deleteSetting(`update_notified:${result.version}`);
